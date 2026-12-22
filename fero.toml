@@ -5,7 +5,7 @@ description = "Cross-platform real-time audio playback, multi-bus mixing, spatia
 license = "MIT"
 repository = "https://github.com/fero-crates/audio"
 authors = ["Fero Contributors"]
-categories = ["multimedia::audio", "game-development"]
+categories = ["game-development", "encoding"]
 keywords = ["audio", "sound", "mixer", "game", "wav"]
 
 [features]
