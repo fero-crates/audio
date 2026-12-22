@@ -238,9 +238,8 @@ impl WavStreamInner {
         if self.raw_buf.len() < need_bytes {
             self.raw_buf.resize(need_bytes, 0);
         }
-        let got = match self.src.read_exact_or_eof(&mut self.raw_buf[..need_bytes]) {
-            Ok(n) => n,
-            Err(_) => return 0,
+        let Ok(got) = self.src.read_exact_or_eof(&mut self.raw_buf[..need_bytes]) else {
+            return 0;
         };
         let got_frames = got / self.bytes_per_frame;
         self.bytes_read += (got_frames * self.bytes_per_frame) as u64;
@@ -392,9 +391,8 @@ impl QoaStreamInner {
             return false;
         }
         let mut fh_bytes = [0u8; 8];
-        let got_hdr = match self.src.read_exact_or_eof(&mut fh_bytes) {
-            Ok(n) => n,
-            Err(_) => return false,
+        let Ok(got_hdr) = self.src.read_exact_or_eof(&mut fh_bytes) else {
+            return false;
         };
         if got_hdr < 8 {
             return false;
@@ -408,9 +406,8 @@ impl QoaStreamInner {
         self.raw_frame.resize(f_size, 0);
         self.raw_frame[..8].copy_from_slice(&fh_bytes);
         let payload = f_size - 8;
-        let got_body = match self.src.read_exact_or_eof(&mut self.raw_frame[8..f_size]) {
-            Ok(n) => n,
-            Err(_) => return false,
+        let Ok(got_body) = self.src.read_exact_or_eof(&mut self.raw_frame[8..f_size]) else {
+            return false;
         };
         if got_body < payload {
             return false;
