@@ -1,0 +1,1172 @@
+//! Real-time polyphonic software mixer with multi-bus routing, smooth fading,
+//! resampling, equal-power stereo panning, global listener + emitter spatial audio,
+//! and voice-stealing protection.
+
+use crate::{sound::SoundData, stream::SoundStream};
+
+const BUS_SLOT_COUNT: usize = 16;
+const DEFAULT_MAX_VOICES: usize = 128;
+const RAMP_SECS: f32 = 0.008;
+
+/// Unique identifier for an active voice playing on a [`Mixer`] or [`crate::AudioEngine`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SoundId(pub u64);
+
+/// Logical mixing bus used to group sounds (for example music vs. sound effects).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum BusId {
+    /// Master bus (applies globally after all sub-buses are summed).
+    Master,
+    /// Background music bus.
+    Music,
+    /// Sound effects bus (default for [`PlayOptions::sfx`]).
+    Sfx,
+    /// Dialogue / voice-over bus.
+    Voice,
+    /// User-defined custom bus index (`0..12`).
+    Custom(u8),
+}
+
+impl BusId {
+    #[inline]
+    fn slot(self) -> usize {
+        match self {
+            BusId::Master => 0,
+            BusId::Music => 1,
+            BusId::Sfx => 2,
+            BusId::Voice => 3,
+            BusId::Custom(n) => (4 + (n as usize)).min(BUS_SLOT_COUNT - 1),
+        }
+    }
+}
+
+/// Playback lifecycle state of a voice.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PlaybackState {
+    /// Voice is actively advancing and contributing samples to the mix.
+    Playing,
+    /// Voice is paused at its current playback cursor.
+    Paused,
+    /// Voice has finished playing or was explicitly stopped.
+    Stopped,
+}
+
+/// 2D/3D emitter positioning parameters evaluated relative to the mixer's global listener.
+///
+/// Update the player/camera once per frame via [`Mixer::set_listener_2d`] or
+/// [`Mixer::set_listener_3d`] (or on [`crate::AudioEngine`]) and every active emitter voice
+/// automatically recalculates its distance attenuation and stereo pan.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct EmitterParams {
+    /// Emitter world position `(x, y, z)`.
+    pub position: [f32; 3],
+    /// Distance within which the sound plays at full volume.
+    pub ref_distance: f32,
+    /// Distance at which the sound attenuates to silence.
+    pub max_distance: f32,
+    /// Rolloff exponent controlling how quickly volume drops with distance (`1.0` = linear).
+    pub rolloff: f32,
+}
+
+impl EmitterParams {
+    /// Creates 2D emitter parameters (`z = 0`).
+    pub fn from_2d(position: [f32; 2], max_distance: f32) -> EmitterParams {
+        EmitterParams {
+            position: [position[0], position[1], 0.0],
+            ref_distance: (max_distance * 0.1).max(0.5),
+            max_distance: max_distance.max(1.0),
+            rolloff: 1.0,
+        }
+    }
+
+    /// Creates 3D emitter parameters with explicit reference and maximum distances.
+    pub fn from_3d(position: [f32; 3], ref_distance: f32, max_distance: f32) -> EmitterParams {
+        EmitterParams {
+            position,
+            ref_distance: ref_distance.max(0.01),
+            max_distance: max_distance.max(ref_distance + 0.01),
+            rolloff: 1.0,
+        }
+    }
+
+    /// Computes `(attenuation_gain, stereo_pan)` relative to `listener_pos` and `listener_right`.
+    pub fn compute_for_listener(
+        &self,
+        listener_pos: [f32; 3],
+        listener_right: [f32; 3],
+    ) -> (f32, f32) {
+        let sp = SpatialParams {
+            listener_pos,
+            listener_right,
+            emitter_pos: self.position,
+            ref_distance: self.ref_distance,
+            max_distance: self.max_distance,
+            rolloff: self.rolloff,
+        };
+        sp.compute_gain_and_pan()
+    }
+}
+
+/// Self-contained 2D/3D spatial positioning parameters (both listener and emitter).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SpatialParams {
+    /// Listener position `(x, y, z)` in world units.
+    pub listener_pos: [f32; 3],
+    /// Unit right-vector of the listener's head/camera (default `[1, 0, 0]`).
+    pub listener_right: [f32; 3],
+    /// Emitter position `(x, y, z)` in world units.
+    pub emitter_pos: [f32; 3],
+    /// Distance within which the sound plays at full volume.
+    pub ref_distance: f32,
+    /// Distance at which the sound attenuates to silence.
+    pub max_distance: f32,
+    /// Rolloff exponent controlling how quickly volume drops with distance (`1.0` = linear).
+    pub rolloff: f32,
+}
+
+impl SpatialParams {
+    /// Creates 2D spatial parameters (`z = 0`, listener facing `+y` with right = `+x`).
+    pub fn from_2d(listener: [f32; 2], emitter: [f32; 2], max_distance: f32) -> SpatialParams {
+        SpatialParams {
+            listener_pos: [listener[0], listener[1], 0.0],
+            listener_right: [1.0, 0.0, 0.0],
+            emitter_pos: [emitter[0], emitter[1], 0.0],
+            ref_distance: (max_distance * 0.1).max(0.5),
+            max_distance: max_distance.max(1.0),
+            rolloff: 1.0,
+        }
+    }
+
+    /// Creates 3D spatial parameters with an explicit listener right-axis vector.
+    pub fn from_3d(
+        listener_pos: [f32; 3],
+        listener_right: [f32; 3],
+        emitter_pos: [f32; 3],
+        ref_distance: f32,
+        max_distance: f32,
+    ) -> SpatialParams {
+        SpatialParams {
+            listener_pos,
+            listener_right,
+            emitter_pos,
+            ref_distance: ref_distance.max(0.01),
+            max_distance: max_distance.max(ref_distance + 0.01),
+            rolloff: 1.0,
+        }
+    }
+
+    /// Computes `(attenuation_gain, stereo_pan)` where `gain` is in `[0.0, 1.0]`
+    /// and `pan` is in `[-1.0, 1.0]` (`-1.0` = hard left, `1.0` = hard right).
+    pub fn compute_gain_and_pan(&self) -> (f32, f32) {
+        let dx = self.emitter_pos[0] - self.listener_pos[0];
+        let dy = self.emitter_pos[1] - self.listener_pos[1];
+        let dz = self.emitter_pos[2] - self.listener_pos[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+
+        let ref_d = self.ref_distance.max(0.001);
+        let max_d = self.max_distance.max(ref_d + 0.001);
+        let gain = if dist <= ref_d {
+            1.0
+        } else if dist >= max_d {
+            0.0
+        } else {
+            let t = (dist - ref_d) / (max_d - ref_d);
+            let roll = self.rolloff.max(0.1);
+            (1.0 - t).powf(roll).clamp(0.0, 1.0)
+        };
+
+        let pan = if dist < 0.0001 {
+            0.0
+        } else {
+            let rx = self.listener_right[0];
+            let ry = self.listener_right[1];
+            let rz = self.listener_right[2];
+            let rlen = (rx * rx + ry * ry + rz * rz).sqrt();
+            if rlen < 0.0001 {
+                0.0
+            } else {
+                let dot = (dx * rx + dy * ry + dz * rz) / (dist * rlen);
+                dot.clamp(-1.0, 1.0)
+            }
+        };
+
+        (gain, pan)
+    }
+}
+
+/// Playback configuration passed to [`Mixer::play_with`], [`Mixer::play_stream_with`],
+/// [`crate::AudioEngine::play_with`], and [`crate::AudioEngine::play_stream_with`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayOptions {
+    /// Linear gain multiplier (`0.0` = silent, `1.0` = unity).
+    pub volume: f32,
+    /// Playback speed / pitch ratio (`1.0` = normal, `2.0` = one octave up).
+    pub pitch: f32,
+    /// Stereo pan (`-1.0` = full left, `0.0` = center, `1.0` = full right).
+    pub pan: f32,
+    /// Whether playback wraps seamlessly upon reaching the end (or `loop_region` end).
+    pub looping: bool,
+    /// Optional seamless loop sub-region `(start_secs, end_secs)` inside the clip or stream.
+    pub loop_region: Option<(f64, f64)>,
+    /// Optional linear fade-in duration in seconds (`0.0` = immediate).
+    pub fade_in_secs: f32,
+    /// Mixing bus that this voice routes into.
+    pub bus: BusId,
+    /// If `true`, the voice is created in [`PlaybackState::Paused`] until resumed.
+    pub start_paused: bool,
+    /// Optional explicit listener+emitter spatial positioning snapshot.
+    pub spatial: Option<SpatialParams>,
+    /// Optional world-space emitter evaluated dynamically against the mixer's global listener.
+    pub emitter: Option<EmitterParams>,
+}
+
+impl Default for PlayOptions {
+    fn default() -> PlayOptions {
+        PlayOptions::sfx()
+    }
+}
+
+impl PlayOptions {
+    /// Preset for one-shot sound effects (`BusId::Sfx`, non-looping).
+    pub fn sfx() -> PlayOptions {
+        PlayOptions {
+            volume: 1.0,
+            pitch: 1.0,
+            pan: 0.0,
+            looping: false,
+            loop_region: None,
+            fade_in_secs: 0.0,
+            bus: BusId::Sfx,
+            start_paused: false,
+            spatial: None,
+            emitter: None,
+        }
+    }
+
+    /// Preset for looping background music (`BusId::Music`, `looping = true`).
+    pub fn music() -> PlayOptions {
+        PlayOptions {
+            volume: 1.0,
+            pitch: 1.0,
+            pan: 0.0,
+            looping: true,
+            loop_region: None,
+            fade_in_secs: 0.0,
+            bus: BusId::Music,
+            start_paused: false,
+            spatial: None,
+            emitter: None,
+        }
+    }
+
+    /// Sets the linear playback volume (clamped to `>= 0.0`).
+    pub fn with_volume(mut self, volume: f32) -> PlayOptions {
+        self.volume = volume.max(0.0);
+        self
+    }
+
+    /// Sets the pitch / speed multiplier (clamped to `[0.05, 8.0]`).
+    pub fn with_pitch(mut self, pitch: f32) -> PlayOptions {
+        self.pitch = pitch.clamp(0.05, 8.0);
+        self
+    }
+
+    /// Sets stereo pan (`-1.0` = left, `0.0` = center, `1.0` = right).
+    pub fn with_pan(mut self, pan: f32) -> PlayOptions {
+        self.pan = pan.clamp(-1.0, 1.0);
+        self
+    }
+
+    /// Enables or disables seamless looping.
+    pub fn with_looping(mut self, looping: bool) -> PlayOptions {
+        self.looping = looping;
+        self
+    }
+
+    /// Sets a custom loop sub-region in seconds `(start_secs, end_secs)` and enables looping.
+    pub fn with_loop_region(mut self, start_secs: f64, end_secs: f64) -> PlayOptions {
+        self.looping = true;
+        self.loop_region = Some((start_secs.max(0.0), end_secs.max(start_secs)));
+        self
+    }
+
+    /// Sets a click-free linear fade-in duration in seconds.
+    pub fn with_fade_in(mut self, secs: f32) -> PlayOptions {
+        self.fade_in_secs = secs.max(0.0);
+        self
+    }
+
+    /// Assigns the voice to a specific mixing [`BusId`].
+    pub fn with_bus(mut self, bus: BusId) -> PlayOptions {
+        self.bus = bus;
+        self
+    }
+
+    /// Creates the voice paused until [`Mixer::resume`] is called.
+    pub fn with_start_paused(mut self, paused: bool) -> PlayOptions {
+        self.start_paused = paused;
+        self
+    }
+
+    /// Applies explicit listener + emitter spatial positioning to this voice.
+    pub fn with_spatial(mut self, spatial: SpatialParams) -> PlayOptions {
+        self.spatial = Some(spatial);
+        self.emitter = None;
+        self
+    }
+
+    /// Binds this voice to a world-space [`EmitterParams`] tracked against the global listener.
+    pub fn with_emitter(mut self, emitter: EmitterParams) -> PlayOptions {
+        self.emitter = Some(emitter);
+        self.spatial = None;
+        self
+    }
+
+    /// Convenience helper for binding a 2D emitter at `position` with `max_distance`.
+    pub fn with_emitter_2d(self, position: [f32; 2], max_distance: f32) -> PlayOptions {
+        self.with_emitter(EmitterParams::from_2d(position, max_distance))
+    }
+}
+
+struct BusState {
+    volume: f32,
+    muted: bool,
+}
+
+pub(crate) struct StreamCursor {
+    stream: SoundStream,
+    channels: usize,
+    sample_rate: u32,
+    chunk: Vec<f32>,
+    chunk_frames: usize,
+    chunk_pos: usize,
+    frames_pulled: u64,
+    loop_start: u64,
+    loop_end: Option<u64>,
+    cur: (f32, f32),
+    next: (f32, f32),
+    has_next: bool,
+    frac: f64,
+    eof: bool,
+}
+
+impl StreamCursor {
+    pub(crate) fn new(stream: SoundStream, opts: &PlayOptions) -> StreamCursor {
+        let channels = (stream.channels() as usize).max(1);
+        let sample_rate = stream.sample_rate();
+        let sr_f64 = sample_rate as f64;
+        let (loop_start, loop_end) = match opts.loop_region {
+            Some((s, e)) => {
+                let sf = (s.max(0.0) * sr_f64).round() as u64;
+                let ef = (e.max(0.0) * sr_f64).round() as u64;
+                if ef > sf { (sf, Some(ef)) } else { (0, None) }
+            }
+            None => (0, None),
+        };
+
+        let mut cursor = StreamCursor {
+            stream,
+            channels,
+            sample_rate,
+            chunk: vec![0.0f32; 512 * channels],
+            chunk_frames: 0,
+            chunk_pos: 0,
+            frames_pulled: 0,
+            loop_start,
+            loop_end,
+            cur: (0.0, 0.0),
+            next: (0.0, 0.0),
+            has_next: false,
+            frac: 0.0,
+            eof: false,
+        };
+        match cursor.pull_frame(opts.looping) {
+            Some(first) => {
+                cursor.cur = first;
+                match cursor.pull_frame(opts.looping) {
+                    Some(second) => {
+                        cursor.next = second;
+                        cursor.has_next = true;
+                    }
+                    None => {
+                        cursor.next = first;
+                        cursor.has_next = false;
+                    }
+                }
+            }
+            None => {
+                cursor.eof = true;
+            }
+        }
+        cursor
+    }
+
+    fn pull_frame(&mut self, looping: bool) -> Option<(f32, f32)> {
+        // Check explicit loop_region upper bound before pulling the next frame
+        if looping {
+            if let Some(end_f) = self.loop_end {
+                if self.frames_pulled >= end_f {
+                    if self.stream.seek_frame(self.loop_start).is_ok() {
+                        self.frames_pulled = self.loop_start;
+                        self.chunk_frames = 0;
+                        self.chunk_pos = 0;
+                    } else {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        if self.chunk_pos >= self.chunk_frames {
+            self.chunk_frames = self.stream.read_frames(&mut self.chunk);
+            self.chunk_pos = 0;
+            if self.chunk_frames == 0 {
+                if looping && self.stream.seek_frame(self.loop_start).is_ok() {
+                    self.frames_pulled = self.loop_start;
+                    self.chunk_frames = self.stream.read_frames(&mut self.chunk);
+                    self.chunk_pos = 0;
+                }
+                if self.chunk_frames == 0 {
+                    return None;
+                }
+            }
+        }
+        let base = self.chunk_pos * self.channels;
+        self.chunk_pos += 1;
+        self.frames_pulled += 1;
+        if self.channels == 1 {
+            let s = self.chunk[base];
+            Some((s, s))
+        } else {
+            Some((self.chunk[base], self.chunk[base + 1]))
+        }
+    }
+
+    #[inline]
+    fn sample_linear(&self) -> (f32, f32) {
+        let t = self.frac as f32;
+        (
+            self.cur.0 + (self.next.0 - self.cur.0) * t,
+            self.cur.1 + (self.next.1 - self.cur.1) * t,
+        )
+    }
+
+    fn advance(&mut self, step: f64, looping: bool) {
+        self.frac += step;
+        while self.frac >= 1.0 {
+            self.frac -= 1.0;
+            if !self.has_next {
+                self.eof = true;
+                break;
+            }
+            self.cur = self.next;
+            match self.pull_frame(looping) {
+                Some(nf) => {
+                    self.next = nf;
+                    self.has_next = true;
+                }
+                None => {
+                    self.next = self.cur;
+                    self.has_next = false;
+                }
+            }
+        }
+    }
+}
+
+enum VoiceSource {
+    Buffered {
+        sound: SoundData,
+        pos_frames: f64,
+        loop_start: f64,
+        loop_end: f64,
+    },
+    Streamed(Box<StreamCursor>),
+}
+
+struct Voice {
+    id: SoundId,
+    source: VoiceSource,
+    bus: BusId,
+    volume: f32,
+    target_volume: f32,
+    volume_step: f32,
+    stop_on_fade_end: bool,
+    pitch: f32,
+    pan: f32,
+    spatial_gain: f32,
+    emitter: Option<EmitterParams>,
+    looping: bool,
+    paused: bool,
+    stopped: bool,
+}
+
+impl Voice {
+    fn resolve_spatial(
+        opts: &PlayOptions,
+        listener_pos: [f32; 3],
+        listener_right: [f32; 3],
+    ) -> (f32, f32, Option<EmitterParams>) {
+        if let Some(em) = opts.emitter {
+            let (g, p) = em.compute_for_listener(listener_pos, listener_right);
+            (g, p, Some(em))
+        } else if let Some(ref sp) = opts.spatial {
+            let (g, p) = sp.compute_gain_and_pan();
+            (g, p, None)
+        } else {
+            (1.0, opts.pan.clamp(-1.0, 1.0), None)
+        }
+    }
+
+    fn new_buffered(
+        id: SoundId,
+        sound: SoundData,
+        opts: &PlayOptions,
+        out_rate: u32,
+        listener_pos: [f32; 3],
+        listener_right: [f32; 3],
+    ) -> Voice {
+        let total_frames = sound.frame_count() as f64;
+        let clip_rate = sound.sample_rate() as f64;
+        let (loop_start, loop_end) = match opts.loop_region {
+            Some((s, e)) => {
+                let sf = (s * clip_rate).clamp(0.0, total_frames);
+                let ef = (e * clip_rate).clamp(sf, total_frames);
+                if ef > sf + 1.0 {
+                    (sf, ef)
+                } else {
+                    (0.0, total_frames)
+                }
+            }
+            None => (0.0, total_frames),
+        };
+
+        let (spatial_gain, pan, emitter) =
+            Voice::resolve_spatial(opts, listener_pos, listener_right);
+        let target = opts.volume.max(0.0);
+        let (start_vol, step) = if opts.fade_in_secs > 0.0005 {
+            let frames = (opts.fade_in_secs * (out_rate as f32)).max(1.0);
+            (0.0, target / frames)
+        } else {
+            (target, 0.0)
+        };
+
+        Voice {
+            id,
+            source: VoiceSource::Buffered {
+                sound,
+                pos_frames: 0.0,
+                loop_start,
+                loop_end,
+            },
+            bus: opts.bus,
+            volume: start_vol,
+            target_volume: target,
+            volume_step: step,
+            stop_on_fade_end: false,
+            pitch: opts.pitch.clamp(0.05, 8.0),
+            pan,
+            spatial_gain,
+            emitter,
+            looping: opts.looping,
+            paused: opts.start_paused,
+            stopped: total_frames <= 0.0,
+        }
+    }
+
+    fn from_cursor(
+        id: SoundId,
+        cursor: StreamCursor,
+        opts: &PlayOptions,
+        out_rate: u32,
+        listener_pos: [f32; 3],
+        listener_right: [f32; 3],
+    ) -> Voice {
+        let (spatial_gain, pan, emitter) =
+            Voice::resolve_spatial(opts, listener_pos, listener_right);
+        let target = opts.volume.max(0.0);
+        let (start_vol, step) = if opts.fade_in_secs > 0.0005 {
+            let frames = (opts.fade_in_secs * (out_rate as f32)).max(1.0);
+            (0.0, target / frames)
+        } else {
+            (target, 0.0)
+        };
+        let empty = cursor.eof;
+
+        Voice {
+            id,
+            source: VoiceSource::Streamed(Box::new(cursor)),
+            bus: opts.bus,
+            volume: start_vol,
+            target_volume: target,
+            volume_step: step,
+            stop_on_fade_end: false,
+            pitch: opts.pitch.clamp(0.05, 8.0),
+            pan,
+            spatial_gain,
+            emitter,
+            looping: opts.looping,
+            paused: opts.start_paused,
+            stopped: empty,
+        }
+    }
+
+    #[inline]
+    fn source_sample_rate(&self) -> u32 {
+        match self.source {
+            VoiceSource::Buffered { ref sound, .. } => sound.sample_rate(),
+            VoiceSource::Streamed(ref c) => c.sample_rate,
+        }
+    }
+
+    #[inline]
+    fn current_stereo(&self) -> (f32, f32) {
+        match self.source {
+            VoiceSource::Buffered {
+                ref sound,
+                pos_frames,
+                ..
+            } => sound.sample_stereo_linear(pos_frames),
+            VoiceSource::Streamed(ref c) => c.sample_linear(),
+        }
+    }
+
+    #[inline]
+    fn advance_step(&mut self, step: f64) {
+        let looping = self.looping;
+        match self.source {
+            VoiceSource::Buffered {
+                ref sound,
+                ref mut pos_frames,
+                loop_start,
+                loop_end,
+            } => {
+                *pos_frames += step;
+                let total_frames = sound.frame_count() as f64;
+                if looping {
+                    let loop_len = loop_end - loop_start;
+                    if loop_len > 0.0 && *pos_frames >= loop_end {
+                        *pos_frames = loop_start + ((*pos_frames - loop_start) % loop_len);
+                    }
+                } else if *pos_frames >= total_frames {
+                    self.stopped = true;
+                }
+            }
+            VoiceSource::Streamed(ref mut c) => {
+                c.advance(step, looping);
+                if c.eof {
+                    self.stopped = true;
+                }
+            }
+        }
+    }
+
+    fn ramp_volume_to(&mut self, target: f32, duration_secs: f32, out_rate: u32, stop_after: bool) {
+        let tgt = target.max(0.0);
+        self.target_volume = tgt;
+        self.stop_on_fade_end = stop_after;
+        if duration_secs <= 0.0005 {
+            self.volume = tgt;
+            self.volume_step = 0.0;
+            if stop_after {
+                self.stopped = true;
+            }
+        } else {
+            let frames = (duration_secs * (out_rate as f32)).max(1.0);
+            self.volume_step = (tgt - self.volume) / frames;
+        }
+    }
+}
+
+/// Real-time polyphonic stereo software mixer.
+///
+/// Can be driven directly offline via [`Mixer::render`] (ideal for unit tests, headless
+/// simulation, or rendering audio to disk) or owned internally by [`crate::AudioEngine`].
+///
+/// # Example
+/// ```fero
+/// use audio::{Mixer, PlayOptions, SoundData};
+///
+/// let clip = SoundData::new(vec![0.5; 480], 48_000, 1).unwrap();
+/// let mut mixer = Mixer::new(48_000);
+/// mixer.play_with(&clip, PlayOptions::sfx().with_volume(0.8));
+///
+/// let mut out = vec![0.0f32; 128];
+/// mixer.render(&mut out);
+/// assert!(out[0] > 0.0);
+/// ```
+pub struct Mixer {
+    sample_rate: u32,
+    next_id: u64,
+    voices: Vec<Voice>,
+    max_voices: usize,
+    buses: Vec<BusState>,
+    listener_pos: [f32; 3],
+    listener_right: [f32; 3],
+    soft_limiter: bool,
+}
+
+impl Mixer {
+    /// Creates a new stereo mixer targeting `sample_rate` Hz (e.g. `48_000`).
+    pub fn new(sample_rate: u32) -> Mixer {
+        let sr = sample_rate.max(8_000);
+        let mut buses = Vec::with_capacity(BUS_SLOT_COUNT);
+        for _ in 0..BUS_SLOT_COUNT {
+            buses.push(BusState {
+                volume: 1.0,
+                muted: false,
+            });
+        }
+        Mixer {
+            sample_rate: sr,
+            next_id: 1,
+            voices: Vec::new(),
+            max_voices: DEFAULT_MAX_VOICES,
+            buses,
+            listener_pos: [0.0, 0.0, 0.0],
+            listener_right: [1.0, 0.0, 0.0],
+            soft_limiter: true,
+        }
+    }
+
+    /// Returns the mixer's output sample rate in Hz.
+    #[inline]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Enables or disables the master soft-clipping limiter (enabled by default).
+    pub fn set_soft_limiter(&mut self, enabled: bool) {
+        self.soft_limiter = enabled;
+    }
+
+    /// Sets the maximum simultaneous voice cap (default `128`).
+    ///
+    /// When the cap is reached, the oldest non-looping voice is stolen first so
+    /// dense game sound storms never stall the audio thread.
+    pub fn set_max_voices(&mut self, max_voices: usize) {
+        self.max_voices = max_voices.max(1);
+    }
+
+    /// Returns the maximum simultaneous voice cap.
+    #[inline]
+    pub fn max_voices(&self) -> usize {
+        self.max_voices
+    }
+
+    /// Updates the global 2D listener position (`z = 0`, facing `+y`, right `+x`)
+    /// and refreshes all active emitter voices.
+    pub fn set_listener_2d(&mut self, position: [f32; 2]) {
+        self.set_listener_3d([position[0], position[1], 0.0], [1.0, 0.0, 0.0]);
+    }
+
+    /// Updates the global 3D listener position and right-axis vector, refreshing all
+    /// active voices bound with [`EmitterParams`].
+    pub fn set_listener_3d(&mut self, position: [f32; 3], right: [f32; 3]) {
+        self.listener_pos = position;
+        self.listener_right = right;
+        for v in self.voices.iter_mut() {
+            if let Some(em) = v.emitter {
+                let (g, p) = em.compute_for_listener(self.listener_pos, self.listener_right);
+                v.spatial_gain = g;
+                v.pan = p;
+            }
+        }
+    }
+
+    /// Returns the current global listener world position `(x, y, z)`.
+    #[inline]
+    pub fn listener_position(&self) -> [f32; 3] {
+        self.listener_pos
+    }
+
+    /// Plays `sound` with default SFX options on [`BusId::Sfx`] and returns its [`SoundId`].
+    pub fn play(&mut self, sound: &SoundData) -> SoundId {
+        self.play_with(sound, PlayOptions::sfx())
+    }
+
+    /// Plays `sound` with explicit [`PlayOptions`] and returns its [`SoundId`].
+    pub fn play_with(&mut self, sound: &SoundData, opts: PlayOptions) -> SoundId {
+        let id = SoundId(self.next_id);
+        self.next_id += 1;
+        let voice = Voice::new_buffered(
+            id,
+            sound.clone(),
+            &opts,
+            self.sample_rate,
+            self.listener_pos,
+            self.listener_right,
+        );
+        self.push_voice(voice);
+        id
+    }
+
+    /// Streams `stream` on [`BusId::Music`] (looping disabled unless specified in
+    /// [`PlayOptions::music`]) and returns its [`SoundId`].
+    pub fn play_stream(&mut self, stream: SoundStream) -> SoundId {
+        self.play_stream_with(stream, PlayOptions::music().with_looping(false))
+    }
+
+    /// Streams `stream` incrementally with explicit [`PlayOptions`] and returns its [`SoundId`].
+    pub fn play_stream_with(&mut self, stream: SoundStream, opts: PlayOptions) -> SoundId {
+        let cursor = StreamCursor::new(stream, &opts);
+        self.insert_stream_cursor(cursor, &opts)
+    }
+
+    /// Inserts an already-primed [`StreamCursor`] (used by [`crate::AudioEngine`] so initial
+    /// file reads happen outside the real-time audio mutex).
+    pub(crate) fn insert_stream_cursor(
+        &mut self,
+        cursor: StreamCursor,
+        opts: &PlayOptions,
+    ) -> SoundId {
+        let id = SoundId(self.next_id);
+        self.next_id += 1;
+        let voice = Voice::from_cursor(
+            id,
+            cursor,
+            opts,
+            self.sample_rate,
+            self.listener_pos,
+            self.listener_right,
+        );
+        self.push_voice(voice);
+        id
+    }
+
+    fn push_voice(&mut self, voice: Voice) {
+        if voice.stopped {
+            return;
+        }
+        if self.voices.len() >= self.max_voices {
+            self.voices.retain(|v| !v.stopped);
+        }
+        while self.voices.len() >= self.max_voices {
+            // Steal the oldest non-looping voice first; fall back to oldest voice overall
+            let victim = self.voices.iter().position(|v| !v.looping).unwrap_or(0);
+            self.voices.remove(victim);
+        }
+        self.voices.push(voice);
+    }
+
+    /// Returns the current [`PlaybackState`] of `id`.
+    pub fn state(&self, id: SoundId) -> PlaybackState {
+        for v in self.voices.iter() {
+            if v.id == id && !v.stopped {
+                return if v.paused {
+                    PlaybackState::Paused
+                } else {
+                    PlaybackState::Playing
+                };
+            }
+        }
+        PlaybackState::Stopped
+    }
+
+    /// Returns the number of currently active (non-stopped) voices.
+    pub fn active_voice_count(&self) -> usize {
+        self.voices.iter().filter(|v| !v.stopped).count()
+    }
+
+    /// Pauses voice `id`.
+    pub fn pause(&mut self, id: SoundId) {
+        if let Some(v) = self.find_voice_mut(id) {
+            v.paused = true;
+        }
+    }
+
+    /// Resumes a paused voice `id`.
+    pub fn resume(&mut self, id: SoundId) {
+        if let Some(v) = self.find_voice_mut(id) {
+            v.paused = false;
+        }
+    }
+
+    /// Immediately stops voice `id`.
+    pub fn stop(&mut self, id: SoundId) {
+        if let Some(v) = self.find_voice_mut(id) {
+            v.stopped = true;
+        }
+    }
+
+    /// Smoothly fades voice `id` down to silence over `duration_secs` and then stops it.
+    pub fn fade_out(&mut self, id: SoundId, duration_secs: f32) {
+        let sr = self.sample_rate;
+        if let Some(v) = self.find_voice_mut(id) {
+            v.ramp_volume_to(0.0, duration_secs, sr, true);
+        }
+    }
+
+    /// Smoothly adjusts voice `id`'s volume (with an 8ms de-click ramp).
+    pub fn set_volume(&mut self, id: SoundId, volume: f32) {
+        let sr = self.sample_rate;
+        if let Some(v) = self.find_voice_mut(id) {
+            v.ramp_volume_to(volume, RAMP_SECS, sr, false);
+        }
+    }
+
+    /// Smoothly ramps voice `id`'s volume to `volume` over `duration_secs`.
+    pub fn fade_volume(&mut self, id: SoundId, volume: f32, duration_secs: f32) {
+        let sr = self.sample_rate;
+        if let Some(v) = self.find_voice_mut(id) {
+            v.ramp_volume_to(volume, duration_secs, sr, false);
+        }
+    }
+
+    /// Updates the pitch / playback rate ratio of voice `id`.
+    pub fn set_pitch(&mut self, id: SoundId, pitch: f32) {
+        if let Some(v) = self.find_voice_mut(id) {
+            v.pitch = pitch.clamp(0.05, 8.0);
+        }
+    }
+
+    /// Updates the stereo pan (`-1.0..=1.0`) of voice `id`.
+    pub fn set_pan(&mut self, id: SoundId, pan: f32) {
+        if let Some(v) = self.find_voice_mut(id) {
+            v.pan = pan.clamp(-1.0, 1.0);
+            v.spatial_gain = 1.0;
+            v.emitter = None;
+        }
+    }
+
+    /// Updates explicit listener + emitter spatial positioning for an active voice `id`.
+    pub fn set_spatial(&mut self, id: SoundId, spatial: SpatialParams) {
+        if let Some(v) = self.find_voice_mut(id) {
+            let (gain, pan) = spatial.compute_gain_and_pan();
+            v.spatial_gain = gain;
+            v.pan = pan;
+            v.emitter = None;
+        }
+    }
+
+    /// Updates the 3D world position of an emitter-tracked voice `id` relative to the global
+    /// listener.
+    pub fn set_emitter_pos(&mut self, id: SoundId, position: [f32; 3]) {
+        let lpos = self.listener_pos;
+        let lright = self.listener_right;
+        if let Some(v) = self.find_voice_mut(id) {
+            let mut em = v
+                .emitter
+                .unwrap_or_else(|| EmitterParams::from_3d(position, 1.0, 20.0));
+            em.position = position;
+            let (g, p) = em.compute_for_listener(lpos, lright);
+            v.spatial_gain = g;
+            v.pan = p;
+            v.emitter = Some(em);
+        }
+    }
+
+    /// Updates the 2D world position of an emitter-tracked voice `id` relative to the global
+    /// listener.
+    pub fn set_emitter_pos_2d(&mut self, id: SoundId, position: [f32; 2]) {
+        self.set_emitter_pos(id, [position[0], position[1], 0.0]);
+    }
+
+    /// Sets the master output volume (`BusId::Master`).
+    pub fn set_master_volume(&mut self, volume: f32) {
+        self.set_bus_volume(BusId::Master, volume);
+    }
+
+    /// Returns the master output volume.
+    pub fn master_volume(&self) -> f32 {
+        self.bus_volume(BusId::Master)
+    }
+
+    /// Sets the linear volume multiplier for `bus`.
+    pub fn set_bus_volume(&mut self, bus: BusId, volume: f32) {
+        self.buses[bus.slot()].volume = volume.max(0.0);
+    }
+
+    /// Returns the linear volume multiplier for `bus`.
+    pub fn bus_volume(&self, bus: BusId) -> f32 {
+        self.buses[bus.slot()].volume
+    }
+
+    /// Mutes or unmutes `bus`.
+    pub fn set_bus_muted(&mut self, bus: BusId, muted: bool) {
+        self.buses[bus.slot()].muted = muted;
+    }
+
+    /// Returns `true` if `bus` is currently muted.
+    pub fn is_bus_muted(&self, bus: BusId) -> bool {
+        self.buses[bus.slot()].muted
+    }
+
+    /// Pauses every active voice assigned to `bus` (or all voices if `bus == BusId::Master`).
+    pub fn pause_bus(&mut self, bus: BusId) {
+        for v in self.voices.iter_mut() {
+            if bus == BusId::Master || v.bus == bus {
+                v.paused = true;
+            }
+        }
+    }
+
+    /// Resumes every paused voice assigned to `bus` (or all voices if `bus == BusId::Master`).
+    pub fn resume_bus(&mut self, bus: BusId) {
+        for v in self.voices.iter_mut() {
+            if bus == BusId::Master || v.bus == bus {
+                v.paused = false;
+            }
+        }
+    }
+
+    /// Stops every active voice assigned to `bus` (or all voices if `bus == BusId::Master`).
+    pub fn stop_bus(&mut self, bus: BusId) {
+        for v in self.voices.iter_mut() {
+            if bus == BusId::Master || v.bus == bus {
+                v.stopped = true;
+            }
+        }
+    }
+
+    /// Stops all currently playing voices across all buses.
+    pub fn stop_all(&mut self) {
+        self.voices.clear();
+    }
+
+    /// Mixes interleaved stereo `f32` frames (`[L0, R0, L1, R1, ...]`) into `out`.
+    ///
+    /// Any existing contents in `out` are overwritten. Performs zero heap allocations
+    /// during rendering for buffered voices so it is safe to call from real-time callbacks.
+    pub fn render(&mut self, out: &mut [f32]) {
+        for s in out.iter_mut() {
+            *s = 0.0;
+        }
+        let frames = out.len() / 2;
+        if frames == 0 {
+            return;
+        }
+
+        let master = &self.buses[BusId::Master.slot()];
+        if master.muted || master.volume <= 0.0 {
+            self.advance_silently(frames);
+            return;
+        }
+        let master_gain = master.volume;
+        let out_rate_f64 = self.sample_rate as f64;
+
+        let mut any_stopped = false;
+        for v in self.voices.iter_mut() {
+            if v.stopped {
+                any_stopped = true;
+                continue;
+            }
+            if v.paused {
+                continue;
+            }
+
+            let bus_state = &self.buses[v.bus.slot()];
+            let bus_gain = if bus_state.muted {
+                0.0
+            } else {
+                bus_state.volume
+            };
+
+            let step_frames = ((v.source_sample_rate() as f64) / out_rate_f64) * (v.pitch as f64);
+
+            // Equal-power stereo panning law: pan in [-1, 1] -> angle in [0, pi/2]
+            let angle = (v.pan + 1.0) * 0.25 * std::f32::consts::PI;
+            let pan_l = angle.cos() * std::f32::consts::SQRT_2;
+            let pan_r = angle.sin() * std::f32::consts::SQRT_2;
+            let scale_base = bus_gain * v.spatial_gain;
+
+            for f in 0..frames {
+                if v.stopped {
+                    any_stopped = true;
+                    break;
+                }
+
+                // Smooth per-sample volume ramp (click-free fade-in / fade-out / gain changes)
+                if v.volume_step != 0.0 {
+                    v.volume += v.volume_step;
+                    let reached = if v.volume_step > 0.0 {
+                        v.volume >= v.target_volume
+                    } else {
+                        v.volume <= v.target_volume
+                    };
+                    if reached {
+                        v.volume = v.target_volume;
+                        v.volume_step = 0.0;
+                        if v.stop_on_fade_end {
+                            v.stopped = true;
+                            any_stopped = true;
+                            break;
+                        }
+                    }
+                }
+
+                if scale_base > 0.0 && v.volume > 0.0 {
+                    let (sl, sr) = v.current_stereo();
+                    let g = v.volume * scale_base;
+                    out[f * 2] += sl * g * pan_l;
+                    out[f * 2 + 1] += sr * g * pan_r;
+                }
+
+                v.advance_step(step_frames);
+                if v.stopped {
+                    any_stopped = true;
+                    break;
+                }
+            }
+        }
+
+        if any_stopped {
+            self.voices.retain(|v| !v.stopped);
+        }
+
+        // Apply master gain and optional transparent soft-clipping limiter
+        if self.soft_limiter {
+            for s in out.iter_mut() {
+                *s = soft_clip(*s * master_gain);
+            }
+        } else {
+            for s in out.iter_mut() {
+                *s = (*s * master_gain).clamp(-1.0, 1.0);
+            }
+        }
+    }
+
+    fn advance_silently(&mut self, frames: usize) {
+        let out_rate_f64 = self.sample_rate as f64;
+        let mut any_stopped = false;
+        for v in self.voices.iter_mut() {
+            if v.stopped {
+                any_stopped = true;
+                continue;
+            }
+            if v.paused {
+                continue;
+            }
+            let step_frames = ((v.source_sample_rate() as f64) / out_rate_f64) * (v.pitch as f64);
+            v.advance_step(step_frames * (frames as f64));
+            if v.stopped {
+                any_stopped = true;
+            }
+        }
+        if any_stopped {
+            self.voices.retain(|v| !v.stopped);
+        }
+    }
+
+    fn find_voice_mut(&mut self, id: SoundId) -> Option<&mut Voice> {
+        for v in self.voices.iter_mut() {
+            if v.id == id && !v.stopped {
+                return Some(v);
+            }
+        }
+        None
+    }
+}
+
+/// Transparent soft clipper: linear below `0.85`, smooth hyperbolic saturation up to `1.0`.
+#[inline]
+fn soft_clip(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= 0.85 {
+        x
+    } else {
+        let excess = ax - 0.85;
+        let shaped = 0.85 + 0.15 * (excess / (excess + 0.15));
+        if x < 0.0 { -shaped } else { shaped }
+    }
+}

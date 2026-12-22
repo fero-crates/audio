@@ -1,0 +1,33 @@
+//! Error types returned by audio decoding, encoding, and playback operations.
+
+use std::fmt;
+
+/// Convenient result alias for fallible audio operations.
+pub type AudioResult<T> = Result<T, AudioError>;
+
+/// Errors produced when decoding audio assets or opening an OS audio output device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AudioError {
+    /// Failed to read or write an audio file on disk.
+    Io(String),
+    /// Encoded audio bytes are malformed, truncated, or violate the format specification.
+    InvalidFormat(String),
+    /// The audio format, codec feature, or hardware output backend is unsupported.
+    Unsupported(String),
+    /// Invalid user-supplied parameter (such as zero sample rate or channel count).
+    InvalidParameter(String),
+    /// Native OS audio device initialization or playback failed.
+    Device(String),
+}
+
+impl fmt::Display for AudioError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AudioError::Io(msg) => write!(f, "audio I/O error: {}", msg),
+            AudioError::InvalidFormat(msg) => write!(f, "invalid audio format: {}", msg),
+            AudioError::Unsupported(msg) => write!(f, "unsupported audio feature: {}", msg),
+            AudioError::InvalidParameter(msg) => write!(f, "invalid audio parameter: {}", msg),
+            AudioError::Device(msg) => write!(f, "audio device error: {}", msg),
+        }
+    }
+}

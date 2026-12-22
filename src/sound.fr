@@ -1,0 +1,252 @@
+//! Decoded PCM audio clip buffer shared across voices without copying.
+
+use std::{path::Path, sync::Arc};
+
+use crate::error::{AudioError, AudioResult};
+
+/// Speaker channel layout of a [`SoundData`] clip.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ChannelLayout {
+    /// Single-channel monaural audio (`1` sample per frame).
+    Mono,
+    /// Two-channel interleaved stereo audio (`L, R` per frame).
+    Stereo,
+    /// Multi-channel interleaved audio with an explicit channel count (`>= 3`).
+    Multi(u16),
+}
+
+impl ChannelLayout {
+    /// Returns the number of channels represented by this layout.
+    #[inline]
+    pub fn channels(self) -> u16 {
+        match self {
+            ChannelLayout::Mono => 1,
+            ChannelLayout::Stereo => 2,
+            ChannelLayout::Multi(n) => n,
+        }
+    }
+
+    /// Creates a [`ChannelLayout`] from a raw channel count.
+    pub fn from_channels(channels: u16) -> AudioResult<ChannelLayout> {
+        match channels {
+            0 => Err(AudioError::InvalidParameter(
+                "channel count must be at least 1".to_string(),
+            )),
+            1 => Ok(ChannelLayout::Mono),
+            2 => Ok(ChannelLayout::Stereo),
+            n => Ok(ChannelLayout::Multi(n)),
+        }
+    }
+}
+
+/// Immutable, reference-counted PCM audio clip (`f32` samples in `[-1.0, 1.0]`).
+///
+/// Cloning a `SoundData` is cheap (`Arc` clone), making it ideal for firing the same
+/// sound effect many times simultaneously in a game without duplicating sample memory.
+#[derive(Clone, Debug)]
+pub struct SoundData {
+    samples: Arc<Vec<f32>>,
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl SoundData {
+    /// Creates a new [`SoundData`] from interleaved `f32` PCM samples.
+    ///
+    /// Samples are expected to be normalized to `[-1.0, 1.0]`.
+    pub fn new(samples: Vec<f32>, sample_rate: u32, channels: u16) -> AudioResult<SoundData> {
+        if sample_rate == 0 {
+            return Err(AudioError::InvalidParameter(
+                "sample_rate must be non-zero".to_string(),
+            ));
+        }
+        if channels == 0 {
+            return Err(AudioError::InvalidParameter(
+                "channels must be non-zero".to_string(),
+            ));
+        }
+        let ch = channels as usize;
+        if samples.len() % ch != 0 {
+            return Err(AudioError::InvalidParameter(
+                format!(
+                "sample count {} is not divisible by channel count {}",
+                samples.len(),
+                channels
+            ),
+            ));
+        }
+        Ok(SoundData {
+            samples: Arc::new(samples),
+            sample_rate,
+            channels,
+        })
+    }
+
+    /// Creates a [`SoundData`] from signed 16-bit interleaved PCM samples.
+    pub fn from_i16(samples: &[i16], sample_rate: u32, channels: u16) -> AudioResult<SoundData> {
+        let mut floats = Vec::with_capacity(samples.len());
+        for &s in samples.iter() {
+            floats.push((s as f32) / 32768.0);
+        }
+        SoundData::new(floats, sample_rate, channels)
+    }
+
+    /// Auto-detects the container format (WAV, QOA, or FLAC) and decodes `bytes`.
+    pub fn from_bytes(bytes: &[u8]) -> AudioResult<SoundData> {
+        crate::codec::decode(bytes)
+    }
+
+    /// Reads a file from disk and auto-detects its audio format (WAV, QOA, or FLAC).
+    pub fn from_file<P: AsRef<Path>>(path: P) -> AudioResult<SoundData> {
+        let p = path.as_ref();
+        let bytes =
+            std::fs::read(p).map_err(|e| AudioError::Io(format!("{}: {}", p.display(), e)))?;
+        SoundData::from_bytes(&bytes)
+    }
+
+    /// Decodes a RIFF/WAVE clip from in-memory bytes.
+    #[cfg(feature = "wav")]
+    pub fn from_wav_bytes(bytes: &[u8]) -> AudioResult<SoundData> {
+        crate::codec::wav::decode_wav(bytes)
+    }
+
+    /// Reads and decodes a RIFF/WAVE file from disk.
+    #[cfg(feature = "wav")]
+    pub fn from_wav_file<P: AsRef<Path>>(path: P) -> AudioResult<SoundData> {
+        let p = path.as_ref();
+        let bytes =
+            std::fs::read(p).map_err(|e| AudioError::Io(format!("{}: {}", p.display(), e)))?;
+        crate::codec::wav::decode_wav(&bytes)
+    }
+
+    /// Encodes this clip as a 16-bit PCM RIFF/WAVE byte buffer.
+    #[cfg(feature = "wav")]
+    pub fn to_wav_bytes(&self) -> Vec<u8> {
+        crate::codec::wav::encode_wav_pcm16(self)
+    }
+
+    /// Decodes a QOA (Quite OK Audio) clip from in-memory bytes.
+    #[cfg(feature = "qoa")]
+    pub fn from_qoa_bytes(bytes: &[u8]) -> AudioResult<SoundData> {
+        crate::codec::qoa::decode_qoa(bytes)
+    }
+
+    /// Reads and decodes a QOA file from disk.
+    #[cfg(feature = "qoa")]
+    pub fn from_qoa_file<P: AsRef<Path>>(path: P) -> AudioResult<SoundData> {
+        let p = path.as_ref();
+        let bytes =
+            std::fs::read(p).map_err(|e| AudioError::Io(format!("{}: {}", p.display(), e)))?;
+        crate::codec::qoa::decode_qoa(&bytes)
+    }
+
+    /// Encodes this clip into QOA (Quite OK Audio) format.
+    #[cfg(feature = "qoa")]
+    pub fn to_qoa_bytes(&self) -> AudioResult<Vec<u8>> {
+        crate::codec::qoa::encode_qoa(self)
+    }
+
+    /// Decodes a lossless FLAC clip from in-memory bytes.
+    #[cfg(feature = "flac")]
+    pub fn from_flac_bytes(bytes: &[u8]) -> AudioResult<SoundData> {
+        crate::codec::flac::decode_flac(bytes)
+    }
+
+    /// Reads and decodes a lossless FLAC file from disk.
+    #[cfg(feature = "flac")]
+    pub fn from_flac_file<P: AsRef<Path>>(path: P) -> AudioResult<SoundData> {
+        let p = path.as_ref();
+        let bytes =
+            std::fs::read(p).map_err(|e| AudioError::Io(format!("{}: {}", p.display(), e)))?;
+        crate::codec::flac::decode_flac(&bytes)
+    }
+
+    /// Returns the interleaved `f32` sample slice.
+    #[inline]
+    pub fn samples(&self) -> &[f32] {
+        &self.samples
+    }
+
+    /// Returns the clip's sample rate in Hz (e.g. `44100` or `48000`).
+    #[inline]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Returns the number of interleaved channels (`1` = mono, `2` = stereo).
+    #[inline]
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    /// Returns the channel layout enum for this clip.
+    #[inline]
+    pub fn channel_layout(&self) -> ChannelLayout {
+        match self.channels {
+            1 => ChannelLayout::Mono,
+            2 => ChannelLayout::Stereo,
+            n => ChannelLayout::Multi(n),
+        }
+    }
+
+    /// Returns the number of multi-channel frames in this clip.
+    #[inline]
+    pub fn frame_count(&self) -> usize {
+        self.samples.len() / (self.channels as usize)
+    }
+
+    /// Returns the playback duration in seconds at `1.0` pitch.
+    #[inline]
+    pub fn duration_secs(&self) -> f64 {
+        (self.frame_count() as f64) / (self.sample_rate as f64)
+    }
+
+    /// Returns `true` if this clip contains zero frames.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    /// Computes the peak absolute amplitude across all samples.
+    pub fn peak_amplitude(&self) -> f32 {
+        let mut peak = 0.0f32;
+        for &s in self.samples.iter() {
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+        }
+        peak
+    }
+
+    /// Samples a stereo `(left, right)` frame at fractional frame index `pos` using
+    /// linear interpolation for click-free resampling and pitch shifting.
+    #[inline]
+    pub(crate) fn sample_stereo_linear(&self, pos: f64) -> (f32, f32) {
+        let frames = self.frame_count();
+        if frames == 0 {
+            return (0.0, 0.0);
+        }
+        let max_idx = frames - 1;
+        let clamped = pos.clamp(0.0, max_idx as f64);
+        let i0 = clamped as usize;
+        let i1 = if i0 < max_idx { i0 + 1 } else { max_idx };
+        let frac = (clamped - (i0 as f64)) as f32;
+        let ch = self.channels as usize;
+
+        let (l0, r0) = self.frame_stereo(i0, ch);
+        let (l1, r1) = self.frame_stereo(i1, ch);
+        (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+    }
+
+    #[inline]
+    fn frame_stereo(&self, frame: usize, ch: usize) -> (f32, f32) {
+        let base = frame * ch;
+        if ch == 1 {
+            let s = self.samples[base];
+            (s, s)
+        } else {
+            (self.samples[base], self.samples[base + 1])
+        }
+    }
+}

@@ -1,0 +1,295 @@
+//! Procedural waveform synthesizer and retro game sound-effect presets.
+//!
+//! Useful for prototyping games without external audio assets, UI feedback clicks,
+//! chiptune sound effects, and deterministic audio testing.
+
+use crate::sound::SoundData;
+
+/// Basic oscillator waveform shapes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Waveform {
+    /// Pure fundamental sine wave.
+    Sine,
+    /// Classic 50% duty-cycle retro square wave.
+    Square,
+    /// Bright harmonically rich sawtooth wave.
+    Sawtooth,
+    /// Mellow hollow triangle wave.
+    Triangle,
+    /// Deterministic pseudo-random white noise (for explosions and percussion).
+    Noise,
+}
+
+/// ADSR (Attack, Decay, Sustain, Release) amplitude envelope.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Envelope {
+    /// Time in seconds to ramp from `0.0` to `1.0`.
+    pub attack: f32,
+    /// Time in seconds to decay from `1.0` to `sustain`.
+    pub decay: f32,
+    /// Steady sustain level in `[0.0, 1.0]`.
+    pub sustain: f32,
+    /// Tail release time in seconds to fade down to `0.0` at the end of the clip.
+    pub release: f32,
+}
+
+impl Default for Envelope {
+    fn default() -> Envelope {
+        Envelope {
+            attack: 0.008,
+            decay: 0.06,
+            sustain: 0.7,
+            release: 0.05,
+        }
+    }
+}
+
+impl Envelope {
+    /// Evaluates the envelope amplitude at time `t` within a clip of `total_secs`.
+    pub fn sample(&self, t: f32, total_secs: f32) -> f32 {
+        let a = self.attack.max(0.0001);
+        let d = self.decay.max(0.0001);
+        let r = self.release.max(0.0001);
+        let s = self.sustain.clamp(0.0, 1.0);
+        let rel_start = (total_secs - r).max(0.0);
+
+        let base = if t < a {
+            t / a
+        } else if t < a + d {
+            1.0 - (1.0 - s) * ((t - a) / d)
+        } else {
+            s
+        };
+
+        if t >= rel_start && total_secs > 0.0 {
+            let rel_t = ((t - rel_start) / r).clamp(0.0, 1.0);
+            base * (1.0 - rel_t)
+        } else {
+            base
+        }
+    }
+}
+
+/// Generates a mono [`SoundData`] clip playing a fixed-frequency oscillator tone.
+///
+/// # Example
+/// ```fero
+/// use audio::synth::{Envelope, Waveform, tone};
+///
+/// let beep = tone(Waveform::Sine, 440.0, 0.25, 48_000, Envelope::default());
+/// assert_eq!(beep.sample_rate(), 48_000);
+/// assert_eq!(beep.frame_count(), 12_000);
+/// ```
+pub fn tone(
+    waveform: Waveform,
+    freq_hz: f32,
+    duration_secs: f32,
+    sample_rate: u32,
+    env: Envelope,
+) -> SoundData {
+    sweep(waveform, freq_hz, freq_hz, duration_secs, sample_rate, env)
+}
+
+/// Generates a mono [`SoundData`] clip sweeping smoothly from `start_hz` to `end_hz`.
+pub fn sweep(
+    waveform: Waveform,
+    start_hz: f32,
+    end_hz: f32,
+    duration_secs: f32,
+    sample_rate: u32,
+    env: Envelope,
+) -> SoundData {
+    let sr = sample_rate.max(8_000);
+    let dur = duration_secs.max(0.001);
+    let frames = ((dur * (sr as f32)).round() as usize).max(1);
+    let mut samples = Vec::with_capacity(frames);
+    let mut phase = 0.0f64;
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let inv_sr = 1.0 / (sr as f64);
+
+    for i in 0..frames {
+        let t = (i as f32) / (sr as f32);
+        let progress = (t / dur).clamp(0.0, 1.0);
+        let freq = start_hz + (end_hz - start_hz) * progress;
+        phase = (phase + (freq as f64) * inv_sr) % 1.0;
+
+        let raw = osc_sample(waveform, phase as f32, &mut rng);
+        let amp = env.sample(t, dur);
+        samples.push(raw * amp * 0.65);
+    }
+
+    SoundData::new(samples, sr, 1).unwrap()
+}
+
+/// Generates a warm stereo [`SoundData`] chord by layering multiple frequencies.
+pub fn chord(
+    waveform: Waveform,
+    freqs_hz: &[f32],
+    duration_secs: f32,
+    sample_rate: u32,
+    env: Envelope,
+) -> SoundData {
+    let sr = sample_rate.max(8_000);
+    let dur = duration_secs.max(0.001);
+    let frames = ((dur * (sr as f32)).round() as usize).max(1);
+    let mut samples = vec![0.0f32; frames * 2];
+    if freqs_hz.is_empty() {
+        return SoundData::new(samples, sr, 2).unwrap();
+    }
+
+    let inv_n = 0.65 / (freqs_hz.len() as f32);
+    let inv_sr = 1.0 / (sr as f64);
+    let mut phases = vec![0.0f64; freqs_hz.len()];
+    let mut rng = 0xD1B5_4A32_D192_ED03u64;
+
+    for i in 0..frames {
+        let t = (i as f32) / (sr as f32);
+        let amp = env.sample(t, dur) * inv_n;
+        let mut l = 0.0f32;
+        let mut r = 0.0f32;
+        for (vi, &f) in freqs_hz.iter().enumerate() {
+            phases[vi] = (phases[vi] + (f as f64) * inv_sr) % 1.0;
+            let s = osc_sample(waveform, phases[vi] as f32, &mut rng) * amp;
+            // Subtle stereo spread across chord voices
+            let spread = if freqs_hz.len() == 1 {
+                0.5
+            } else {
+                (vi as f32) / ((freqs_hz.len() - 1) as f32)
+            };
+            l += s * (0.75 - 0.35 * spread);
+            r += s * (0.40 + 0.35 * spread);
+        }
+        samples[i * 2] = l;
+        samples[i * 2 + 1] = r;
+    }
+
+    SoundData::new(samples, sr, 2).unwrap()
+}
+
+/// Generates a crisp two-note retro coin pickup sound effect.
+pub fn sfx_coin(sample_rate: u32) -> SoundData {
+    let sr = sample_rate.max(8_000);
+    let dur = 0.24f32;
+    let frames = ((dur * (sr as f32)).round() as usize).max(1);
+    let mut samples = Vec::with_capacity(frames);
+    let mut phase = 0.0f64;
+    let mut rng = 1u64;
+    let inv_sr = 1.0 / (sr as f64);
+    let env = Envelope {
+        attack: 0.004,
+        decay: 0.08,
+        sustain: 0.45,
+        release: 0.12,
+    };
+
+    for i in 0..frames {
+        let t = (i as f32) / (sr as f32);
+        let freq = if t < 0.075 { 987.77 } else { 1318.51 }; // B5 -> E6
+        phase = (phase + (freq as f64) * inv_sr) % 1.0;
+        let s = osc_sample(Waveform::Square, phase as f32, &mut rng) * 0.35
+            + osc_sample(Waveform::Sine, phase as f32, &mut rng) * 0.35;
+        samples.push(s * env.sample(t, dur));
+    }
+    SoundData::new(samples, sr, 1).unwrap()
+}
+
+/// Generates an upward pitch-sweep retro jump sound effect.
+pub fn sfx_jump(sample_rate: u32) -> SoundData {
+    sweep(
+        Waveform::Square,
+        220.0,
+        660.0,
+        0.18,
+        sample_rate,
+        Envelope {
+            attack: 0.005,
+            decay: 0.06,
+            sustain: 0.5,
+            release: 0.08,
+        },
+    )
+}
+
+/// Generates a downward sci-fi laser zap sound effect.
+pub fn sfx_laser(sample_rate: u32) -> SoundData {
+    sweep(
+        Waveform::Sawtooth,
+        1400.0,
+        180.0,
+        0.16,
+        sample_rate,
+        Envelope {
+            attack: 0.003,
+            decay: 0.05,
+            sustain: 0.4,
+            release: 0.07,
+        },
+    )
+}
+
+/// Generates a low-pass-filtered explosion rumble sound effect.
+pub fn sfx_explosion(sample_rate: u32) -> SoundData {
+    let sr = sample_rate.max(8_000);
+    let dur = 0.45f32;
+    let frames = ((dur * (sr as f32)).round() as usize).max(1);
+    let mut samples = Vec::with_capacity(frames);
+    let mut rng = 0x517C_C1B7_2722_0A95u64;
+    let mut lp = 0.0f32;
+    let env = Envelope {
+        attack: 0.004,
+        decay: 0.16,
+        sustain: 0.25,
+        release: 0.25,
+    };
+
+    for i in 0..frames {
+        let t = (i as f32) / (sr as f32);
+        let progress = (t / dur).clamp(0.0, 1.0);
+        let noise = osc_sample(Waveform::Noise, 0.0, &mut rng);
+        // Sweeping one-pole low-pass filter for punchy bass boom
+        let alpha = 0.28 * (1.0 - progress * 0.82);
+        lp += alpha * (noise - lp);
+        samples.push(lp * env.sample(t, dur) * 1.4);
+    }
+    SoundData::new(samples, sr, 1).unwrap()
+}
+
+/// Generates a subtle, crisp UI button click sound effect.
+pub fn sfx_click(sample_rate: u32) -> SoundData {
+    sweep(
+        Waveform::Triangle,
+        900.0,
+        320.0,
+        0.035,
+        sample_rate,
+        Envelope {
+            attack: 0.001,
+            decay: 0.015,
+            sustain: 0.15,
+            release: 0.018,
+        },
+    )
+}
+
+#[inline]
+fn osc_sample(waveform: Waveform, phase: f32, rng: &mut u64) -> f32 {
+    match waveform {
+        Waveform::Sine => (phase * std::f32::consts::TAU).sin(),
+        Waveform::Square => {
+            if phase < 0.5 {
+                1.0
+            } else {
+                -1.0
+            }
+        }
+        Waveform::Sawtooth => 2.0 * phase - 1.0,
+        Waveform::Triangle => 1.0 - 4.0 * (phase - 0.5).abs(),
+        Waveform::Noise => {
+            *rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let bits = (*rng >> 40) as u32;
+            (bits as f32) / 8388608.0 - 1.0
+        }
+    }
+}

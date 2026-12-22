@@ -1,0 +1,85 @@
+use std::bench::{Bencher, black_box};
+
+use audio::{
+    Mixer, PlayOptions,
+    codec::{
+        flac::{decode_flac, encode_flac_pcm16},
+        qoa::{decode_qoa, encode_qoa},
+        wav::{decode_wav, encode_wav_pcm16},
+    },
+    synth::{Envelope, Waveform, chord},
+};
+
+#[bench]
+fn bench_mixer_32_voices_512_frames(b: &mut Bencher) {
+    let clip = chord(
+        Waveform::Sawtooth,
+        &[220.0, 277.18, 329.63],
+        1.0,
+        44_100,
+        Envelope::default(),
+    );
+    let mut mixer = Mixer::new(48_000);
+    for i in 0..32 {
+        let pan = ((i as f32) / 31.0) * 2.0 - 1.0;
+        let pitch = 0.8 + ((i % 7) as f32) * 0.08;
+        mixer.play_with(
+            &clip,
+            PlayOptions::default()
+                .with_looping(true)
+                .with_volume(0.15)
+                .with_pan(pan)
+                .with_pitch(pitch),
+        );
+    }
+    let mut out = vec![0.0f32; 512 * 2];
+    b.iter(|| {
+        mixer.render(&mut out);
+        black_box(out[0]);
+    });
+}
+
+#[bench]
+fn bench_wav_pcm16_decode_1sec(b: &mut Bencher) {
+    let clip = chord(
+        Waveform::Sine,
+        &[261.63, 329.63],
+        1.0,
+        48_000,
+        Envelope::default(),
+    );
+    let bytes = encode_wav_pcm16(&clip);
+    b.iter(|| {
+        black_box(decode_wav(black_box(&bytes)).unwrap().frame_count());
+    });
+}
+
+#[bench]
+fn bench_qoa_decode_1sec(b: &mut Bencher) {
+    let clip = chord(
+        Waveform::Sine,
+        &[261.63, 329.63],
+        1.0,
+        48_000,
+        Envelope::default(),
+    );
+    let bytes = encode_qoa(&clip).unwrap();
+    b.iter(|| {
+        black_box(decode_qoa(black_box(&bytes)).unwrap().frame_count());
+    });
+}
+
+#[bench]
+fn bench_flac_decode_1sec(b: &mut Bencher) {
+    let clip = chord(
+        Waveform::Triangle,
+        &[261.63, 329.63],
+        1.0,
+        48_000,
+        Envelope::default(),
+    );
+    let bytes = encode_flac_pcm16(&clip).unwrap();
+    b.iter(|| {
+        black_box(decode_flac(black_box(&bytes)).unwrap().frame_count());
+    });
+}

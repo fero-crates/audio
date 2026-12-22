@@ -1,0 +1,123 @@
+//! Arcade SFX & Synth Showcase — real-time game audio demo using `audio`.
+//!
+//! Demonstrates multi-bus mixing (`Music` + `Sfx`), looping chords with smooth fade-in/out,
+//! 2D spatial panning sweeps, pitch variation, and zero-asset procedural retro game SFX.
+//!
+//! Run live:
+//! ```sh
+//! fero run --example arcade_sfx
+//! ```
+//!
+//! Pass `--headless` to verify the full mix offline without opening speakers.
+
+use std::time::Duration;
+
+use audio::{
+    prelude::*,
+    synth::{Envelope, Waveform, chord, sfx_coin, sfx_explosion, sfx_jump, sfx_laser},
+};
+
+fn main() {
+    let headless = std::env::args().any(|a| a == "--headless");
+    let silent = std::env::args().any(|a| a == "--silent");
+    let engine = if headless {
+        AudioEngine::new_headless(48_000)
+    } else {
+        AudioEngine::new().expect("failed to open OS audio output device")
+    };
+    if silent {
+        engine.set_master_volume(0.0);
+    }
+
+    let sr = engine.sample_rate();
+    println!(
+        "Fero Audio Arcade Showcase | Backend: {:?} | {} Hz Stereo",
+        engine.backend(),
+        sr
+    );
+
+    // Synthesize a warm looping ambient pad + classic game sound effects
+    let pad_c = chord(
+        Waveform::Triangle,
+        &[130.81, 196.00, 246.94, 329.63],
+        2.0,
+        sr,
+        Envelope {
+            attack: 0.25,
+            decay: 0.30,
+            sustain: 0.65,
+            release: 0.35,
+        },
+    );
+    let coin = sfx_coin(sr);
+    let jump = sfx_jump(sr);
+    let laser = sfx_laser(sr);
+    let boom = sfx_explosion(sr);
+
+    engine.set_bus_volume(BusId::Music, 0.45);
+    engine.set_bus_volume(BusId::Sfx, 0.75);
+
+    println!("1. Starting looping synth pad on Music bus (1.0s fade-in)...");
+    let bgm = engine.play_with(
+        &pad_c,
+        PlayOptions::default()
+            .with_bus(BusId::Music)
+            .with_looping(true)
+            .with_fade_in(1.0),
+    );
+
+    if headless {
+        let mut scratch = vec![0.0f32; 2048];
+        engine.play(&coin);
+        engine.play_with(&jump, PlayOptions::default().with_pan(-0.7));
+        engine.play_with(&laser, PlayOptions::default().with_pan(0.7));
+        engine.play(&boom);
+        engine.render_offline(&mut scratch);
+        let peak = scratch.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        println!("Headless offline mix peak: {:.3}", peak);
+        return;
+    }
+
+    if silent {
+        engine.play(&coin);
+        std::thread::sleep(Duration::from_millis(80));
+        engine.fade_out(bgm, 0.02);
+        std::thread::sleep(Duration::from_millis(40));
+        println!("Silent real-device verification succeeded!");
+        return;
+    }
+
+    std::thread::sleep(Duration::from_millis(700));
+
+    println!("2. Firing spatial coin pickups (left -> center -> right)...");
+    for (i, pan) in [-0.8f32, 0.0, 0.8].iter().enumerate() {
+        let pitch = 1.0 + (i as f32) * 0.12;
+        engine.play_with(
+            &coin,
+            PlayOptions::default().with_pan(*pan).with_pitch(pitch),
+        );
+        std::thread::sleep(Duration::from_millis(260));
+    }
+
+    println!("3. Jump + twin sci-fi laser volley...");
+    engine.play_with(&jump, PlayOptions::default().with_pan(-0.4));
+    std::thread::sleep(Duration::from_millis(280));
+    engine.play_with(
+        &laser,
+        PlayOptions::default().with_pan(-0.6).with_pitch(1.1),
+    );
+    std::thread::sleep(Duration::from_millis(160));
+    engine.play_with(
+        &laser,
+        PlayOptions::default().with_pan(0.6).with_pitch(0.92),
+    );
+    std::thread::sleep(Duration::from_millis(320));
+
+    println!("4. Distant 2D spatial explosion + BGM fade-out...");
+    let sp = SpatialParams::from_2d([0.0, 0.0], [3.5, 2.0], 12.0);
+    engine.play_with(&boom, PlayOptions::default().with_spatial(sp));
+    engine.fade_out(bgm, 1.0);
+    std::thread::sleep(Duration::from_millis(1150));
+
+    println!("Done!");
+}

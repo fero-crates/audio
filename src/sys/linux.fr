@@ -1,0 +1,270 @@
+//! Linux native audio output backend using dynamic PulseAudio/PipeWire (`libpulse-simple.so.0`)
+//! with automatic fallback to ALSA (`libasound.so.2`).
+
+use std::{
+    mem::transmute,
+    ptr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+};
+
+use crate::{
+    engine::AudioBackend,
+    error::{AudioError, AudioResult},
+    mixer::Mixer,
+};
+
+const RTLD_LAZY: i32 = 0x1;
+const PA_STREAM_PLAYBACK: i32 = 1;
+const PA_SAMPLE_FLOAT32LE: i32 = 5;
+const SND_PCM_STREAM_PLAYBACK: i32 = 0;
+const SND_PCM_FORMAT_FLOAT_LE: i32 = 14;
+const SND_PCM_ACCESS_RW_INTERLEAVED: i32 = 3;
+
+extern "C" {
+    fn dlopen(path: *const u8, mode: i32) -> *mut u8;
+    fn dlsym(handle: *mut u8, symbol: *const u8) -> *mut u8;
+}
+
+#[repr(C)]
+struct PaSampleSpec {
+    format: i32,
+    rate: u32,
+    channels: u8,
+}
+
+#[repr(C)]
+struct PaBufferAttr {
+    maxlength: u32,
+    tlength: u32,
+    prebuf: u32,
+    minreq: u32,
+    fragsize: u32,
+}
+
+pub(crate) struct LinuxOutput {
+    stopping: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl LinuxOutput {
+    pub(crate) fn open(
+        mixer: Arc<Mutex<Mixer>>,
+        sample_rate: u32,
+        buffer_frames: u32,
+    ) -> AudioResult<(LinuxOutput, AudioBackend)> {
+        if let Ok(out) = try_open_pulse(mixer.clone(), sample_rate, buffer_frames) {
+            return Ok((out, AudioBackend::PulseAudio));
+        }
+        if let Ok(out) = try_open_alsa(mixer, sample_rate, buffer_frames) {
+            return Ok((out, AudioBackend::Alsa));
+        }
+        Err(AudioError::Device(
+            "failed to open Linux audio output via PulseAudio/PipeWire or ALSA".to_string(),
+        ))
+    }
+}
+
+impl Drop for LinuxOutput {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn try_open_pulse(
+    mixer: Arc<Mutex<Mixer>>,
+    sample_rate: u32,
+    buffer_frames: u32,
+) -> AudioResult<LinuxOutput> {
+    unsafe {
+        let lib = dlopen(b"libpulse-simple.so.0\0".as_ptr(), RTLD_LAZY);
+        if lib.is_null() {
+            return Err(AudioError::Device(
+                "libpulse-simple.so.0 not found".to_string(),
+            ));
+        }
+        let p_new = dlsym(lib, b"pa_simple_new\0".as_ptr());
+        let p_write = dlsym(lib, b"pa_simple_write\0".as_ptr());
+        let p_free = dlsym(lib, b"pa_simple_free\0".as_ptr());
+        if p_new.is_null() || p_write.is_null() || p_free.is_null() {
+            return Err(AudioError::Device("missing pa_simple symbols".to_string()));
+        }
+
+        let new_fn: extern "C" fn(
+            *const u8,
+            *const u8,
+            i32,
+            *const u8,
+            *const u8,
+            *const PaSampleSpec,
+            *const u8,
+            *const PaBufferAttr,
+            *mut i32,
+        ) -> *mut u8 = transmute(p_new);
+        let write_fn: extern "C" fn(*mut u8, *const u8, usize, *mut i32) -> i32 =
+            transmute(p_write);
+        let free_fn: extern "C" fn(*mut u8) = transmute(p_free);
+
+        let frames = (buffer_frames as usize).clamp(128, 4096);
+        let ss = PaSampleSpec {
+            format: PA_SAMPLE_FLOAT32LE,
+            rate: sample_rate,
+            channels: 2,
+        };
+        let tlen = (frames * 2 * 4 * 2) as u32;
+        let attr = PaBufferAttr {
+            maxlength: u32::MAX,
+            tlength: tlen,
+            prebuf: u32::MAX,
+            minreq: u32::MAX,
+            fragsize: u32::MAX,
+        };
+        let mut err = 0i32;
+        let stream = new_fn(
+            ptr::null(),
+            b"fero-audio\0".as_ptr(),
+            PA_STREAM_PLAYBACK,
+            ptr::null(),
+            b"playback\0".as_ptr(),
+            &ss,
+            ptr::null(),
+            &attr,
+            &mut err,
+        );
+        if stream.is_null() {
+            return Err(AudioError::Device(
+                format!(
+                "pa_simple_new failed (code {})",
+                err
+            ),
+            ));
+        }
+
+        let stream_addr = stream as usize;
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop_flag = stopping.clone();
+
+        let worker = std::thread::spawn(move || {
+            let s = stream_addr as *mut u8;
+            let mut buf = vec![0.0f32; frames * 2];
+            let byte_len = buf.len() * 4;
+            let mut w_err = 0i32;
+            while !stop_flag.load(Ordering::Acquire) {
+                if let Ok(mut guard) = mixer.lock() {
+                    guard.render(&mut buf);
+                } else {
+                    for x in buf.iter_mut() {
+                        *x = 0.0;
+                    }
+                }
+                if write_fn(s, buf.as_ptr() as *const u8, byte_len, &mut w_err) < 0 {
+                    break;
+                }
+            }
+            free_fn(s);
+        });
+
+        Ok(LinuxOutput {
+            stopping,
+            worker: Some(worker),
+        })
+    }
+}
+
+fn try_open_alsa(
+    mixer: Arc<Mutex<Mixer>>,
+    sample_rate: u32,
+    buffer_frames: u32,
+) -> AudioResult<LinuxOutput> {
+    unsafe {
+        let lib = dlopen(b"libasound.so.2\0".as_ptr(), RTLD_LAZY);
+        if lib.is_null() {
+            return Err(AudioError::Device("libasound.so.2 not found".to_string()));
+        }
+        let p_open = dlsym(lib, b"snd_pcm_open\0".as_ptr());
+        let p_params = dlsym(lib, b"snd_pcm_set_params\0".as_ptr());
+        let p_writei = dlsym(lib, b"snd_pcm_writei\0".as_ptr());
+        let p_recover = dlsym(lib, b"snd_pcm_recover\0".as_ptr());
+        let p_close = dlsym(lib, b"snd_pcm_close\0".as_ptr());
+        if p_open.is_null()
+            || p_params.is_null()
+            || p_writei.is_null()
+            || p_recover.is_null()
+            || p_close.is_null()
+        {
+            return Err(AudioError::Device("missing ALSA symbols".to_string()));
+        }
+
+        let open_fn: extern "C" fn(*mut *mut u8, *const u8, i32, i32) -> i32 = transmute(p_open);
+        let params_fn: extern "C" fn(*mut u8, i32, i32, u32, u32, i32, u32) -> i32 =
+            transmute(p_params);
+        let writei_fn: extern "C" fn(*mut u8, *const u8, usize) -> isize = transmute(p_writei);
+        let recover_fn: extern "C" fn(*mut u8, i32, i32) -> i32 = transmute(p_recover);
+        let close_fn: extern "C" fn(*mut u8) -> i32 = transmute(p_close);
+
+        let mut pcm: *mut u8 = ptr::null_mut();
+        let rc = open_fn(&mut pcm, b"default\0".as_ptr(), SND_PCM_STREAM_PLAYBACK, 0);
+        if rc < 0 || pcm.is_null() {
+            return Err(AudioError::Device(format!("snd_pcm_open failed ({})", rc)));
+        }
+
+        let frames = (buffer_frames as usize).clamp(128, 4096);
+        let latency_us =
+            ((frames as u64) * 2 * 1_000_000 / (sample_rate as u64)).max(15_000) as u32;
+        let prc = params_fn(
+            pcm,
+            SND_PCM_FORMAT_FLOAT_LE,
+            SND_PCM_ACCESS_RW_INTERLEAVED,
+            2,
+            sample_rate,
+            1,
+            latency_us,
+        );
+        if prc < 0 {
+            let _ = close_fn(pcm);
+            return Err(AudioError::Device(
+                format!(
+                "snd_pcm_set_params failed ({})",
+                prc
+            ),
+            ));
+        }
+
+        let pcm_addr = pcm as usize;
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop_flag = stopping.clone();
+
+        let worker = std::thread::spawn(move || {
+            let h = pcm_addr as *mut u8;
+            let mut buf = vec![0.0f32; frames * 2];
+            while !stop_flag.load(Ordering::Acquire) {
+                if let Ok(mut guard) = mixer.lock() {
+                    guard.render(&mut buf);
+                } else {
+                    for x in buf.iter_mut() {
+                        *x = 0.0;
+                    }
+                }
+                let mut written = writei_fn(h, buf.as_ptr() as *const u8, frames);
+                if written < 0 {
+                    written = recover_fn(h, written as i32, 1) as isize;
+                    if written < 0 {
+                        break;
+                    }
+                }
+            }
+            let _ = close_fn(h);
+        });
+
+        Ok(LinuxOutput {
+            stopping,
+            worker: Some(worker),
+        })
+    }
+}

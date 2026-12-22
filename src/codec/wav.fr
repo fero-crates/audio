@@ -1,0 +1,242 @@
+//! Pure-Fero RIFF/WAVE decoder and encoder.
+//!
+//! Supports uncompressed PCM (8-bit unsigned, 16-bit, 24-bit, and 32-bit signed)
+//! as well as 32-bit IEEE Float (`WAVE_FORMAT_IEEE_FLOAT`) and `WAVE_FORMAT_EXTENSIBLE`.
+
+use crate::{
+    error::{AudioError, AudioResult},
+    sound::SoundData,
+};
+
+const FMT_PCM: u16 = 1;
+const FMT_IEEE_FLOAT: u16 = 3;
+const FMT_EXTENSIBLE: u16 = 0xFFFE;
+
+/// Decodes a RIFF/WAVE byte buffer into a [`SoundData`] clip.
+///
+/// # Example
+/// ```fero
+/// use audio::{
+///     SoundData,
+///     codec::wav::{decode_wav, encode_wav_pcm16},
+/// };
+///
+/// let src = SoundData::new(vec![0.0, 0.5, -0.5, 0.25], 44_100, 2).unwrap();
+/// let bytes = encode_wav_pcm16(&src);
+/// let decoded = decode_wav(&bytes).unwrap();
+/// assert_eq!(decoded.sample_rate(), 44_100);
+/// assert_eq!(decoded.channels(), 2);
+/// assert_eq!(decoded.frame_count(), 2);
+/// ```
+pub fn decode_wav(bytes: &[u8]) -> AudioResult<SoundData> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(AudioError::InvalidFormat(
+            "missing RIFF/WAVE header".to_string(),
+        ));
+    }
+
+    let mut pos = 12usize;
+    let mut format_tag = 0u16;
+    let mut channels = 0u16;
+    let mut sample_rate = 0u32;
+    let mut bits_per_sample = 0u16;
+    let mut found_fmt = false;
+    let mut data_range: Option<(usize, usize)> = None;
+
+    while pos + 8 <= bytes.len() {
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_size = read_u32_le(bytes, pos + 4) as usize;
+        pos += 8;
+        let chunk_end = pos.saturating_add(chunk_size).min(bytes.len());
+
+        if chunk_id == b"fmt " {
+            if chunk_end - pos < 16 {
+                return Err(AudioError::InvalidFormat(
+                    "truncated WAV fmt chunk".to_string(),
+                ));
+            }
+            format_tag = read_u16_le(bytes, pos);
+            channels = read_u16_le(bytes, pos + 2);
+            sample_rate = read_u32_le(bytes, pos + 4);
+            bits_per_sample = read_u16_le(bytes, pos + 14);
+            if format_tag == FMT_EXTENSIBLE && chunk_end - pos >= 40 {
+                // First two bytes of SubFormat GUID encode the underlying format tag
+                format_tag = read_u16_le(bytes, pos + 24);
+            }
+            found_fmt = true;
+        } else if chunk_id == b"data" {
+            data_range = Some((pos, chunk_end));
+        }
+
+        // RIFF chunks are word-aligned (padded by 1 byte if chunk_size is odd)
+        pos = chunk_end;
+        if (chunk_size & 1) == 1 && pos < bytes.len() {
+            pos += 1;
+        }
+    }
+
+    if !found_fmt {
+        return Err(AudioError::InvalidFormat(
+            "WAV file is missing a fmt chunk".to_string(),
+        ));
+    }
+    let (data_start, data_end) = data_range
+        .ok_or_else(|| AudioError::InvalidFormat("WAV file is missing a data chunk".to_string()))?;
+    if channels == 0 || sample_rate == 0 {
+        return Err(AudioError::InvalidFormat(
+            "WAV header has zero channels or sample rate".to_string(),
+        ));
+    }
+
+    let raw = &bytes[data_start..data_end];
+    let samples = match (format_tag, bits_per_sample) {
+        (FMT_PCM, 8) => {
+            let mut out = Vec::with_capacity(raw.len());
+            for &b in raw.iter() {
+                out.push(((b as f32) - 128.0) / 128.0);
+            }
+            out
+        }
+        (FMT_PCM, 16) => {
+            let n = raw.len() / 2;
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let s = i16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+                out.push((s as f32) / 32768.0);
+            }
+            out
+        }
+        (FMT_PCM, 24) => {
+            let n = raw.len() / 3;
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let b0 = raw[i * 3] as i32;
+                let b1 = (raw[i * 3 + 1] as i32) << 8;
+                let b2 = (raw[i * 3 + 2] as i8 as i32) << 16;
+                let val = b0 | b1 | b2;
+                out.push((val as f32) / 8388608.0);
+            }
+            out
+        }
+        (FMT_PCM, 32) => {
+            let n = raw.len() / 4;
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let val = i32::from_le_bytes([
+                    raw[i * 4],
+                    raw[i * 4 + 1],
+                    raw[i * 4 + 2],
+                    raw[i * 4 + 3],
+                ]);
+                out.push(((val as f64) / 2147483648.0) as f32);
+            }
+            out
+        }
+        (FMT_IEEE_FLOAT, 32) => {
+            let n = raw.len() / 4;
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let val = f32::from_le_bytes([
+                    raw[i * 4],
+                    raw[i * 4 + 1],
+                    raw[i * 4 + 2],
+                    raw[i * 4 + 3],
+                ]);
+                out.push(val);
+            }
+            out
+        }
+        _ => {
+            return Err(AudioError::Unsupported(
+                format!(
+                "unsupported WAV format tag {} with {} bits/sample",
+                format_tag, bits_per_sample
+            ),
+            ));
+        }
+    };
+
+    let ch = channels as usize;
+    let aligned_len = (samples.len() / ch) * ch;
+    let trimmed = if aligned_len < samples.len() {
+        samples[..aligned_len].to_vec()
+    } else {
+        samples
+    };
+
+    SoundData::new(trimmed, sample_rate, channels)
+}
+
+/// Encodes `sound` as a standard 16-bit signed PCM RIFF/WAVE file in memory.
+pub fn encode_wav_pcm16(sound: &SoundData) -> Vec<u8> {
+    let channels = sound.channels();
+    let sample_rate = sound.sample_rate();
+    let samples = sound.samples();
+    let data_bytes = (samples.len() * 2) as u32;
+    let riff_size = 36u32.saturating_add(data_bytes);
+    let block_align = channels * 2;
+    let byte_rate = sample_rate * (block_align as u32);
+
+    let mut out = Vec::with_capacity(44 + samples.len() * 2);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&FMT_PCM.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+
+    for &s in samples.iter() {
+        let clamped = s.clamp(-1.0, 1.0);
+        let q = (clamped * 32767.0).round() as i16;
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    out
+}
+
+/// Encodes `sound` as a 32-bit IEEE Float RIFF/WAVE file in memory.
+pub fn encode_wav_f32(sound: &SoundData) -> Vec<u8> {
+    let channels = sound.channels();
+    let sample_rate = sound.sample_rate();
+    let samples = sound.samples();
+    let data_bytes = (samples.len() * 4) as u32;
+    let riff_size = 36u32.saturating_add(data_bytes);
+    let block_align = channels * 4;
+    let byte_rate = sample_rate * (block_align as u32);
+
+    let mut out = Vec::with_capacity(44 + samples.len() * 4);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&FMT_IEEE_FLOAT.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+
+    for &s in samples.iter() {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+#[inline]
+fn read_u16_le(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+#[inline]
+fn read_u32_le(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}

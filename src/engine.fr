@@ -1,0 +1,322 @@
+//! High-level real-time audio engine connecting [`Mixer`] to native OS audio output.
+
+use std::sync::{Arc, Mutex};
+
+use crate::{
+    error::{AudioError, AudioResult},
+    mixer::{BusId, Mixer, PlayOptions, PlaybackState, SoundId, SpatialParams, StreamCursor},
+    sound::SoundData,
+    stream::SoundStream,
+    sys::PlatformOutput,
+};
+
+/// Active audio output backend driving an [`AudioEngine`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AudioBackend {
+    /// Offline / headless mixer without an OS audio device.
+    Headless,
+    /// macOS CoreAudio `AudioQueue` (`AudioToolbox.framework`).
+    AudioQueue,
+    /// Windows Multimedia `waveOut` (`winmm.dll`).
+    WinMm,
+    /// Linux PulseAudio / PipeWire (`libpulse-simple.so.0`).
+    PulseAudio,
+    /// Linux ALSA (`libasound.so.2`).
+    Alsa,
+    /// Browser Web Audio API (`js-wasm32`).
+    WebAudio,
+}
+
+/// Configuration used when initializing an [`AudioEngine`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AudioConfig {
+    /// Output mixing sample rate in Hz (default `48_000`).
+    pub sample_rate: u32,
+    /// Frames rendered per audio callback block (default `512`, ~10.6 ms at 48 kHz).
+    pub buffer_frames: u32,
+    /// When `true`, skips opening an OS audio device and runs in offline headless mode.
+    pub headless: bool,
+}
+
+impl Default for AudioConfig {
+    fn default() -> AudioConfig {
+        AudioConfig {
+            sample_rate: 48_000,
+            buffer_frames: 512,
+            headless: false,
+        }
+    }
+}
+
+impl AudioConfig {
+    /// Creates a headless configuration for offline rendering and automated tests.
+    pub fn headless(sample_rate: u32) -> AudioConfig {
+        AudioConfig {
+            sample_rate: sample_rate.max(8_000),
+            buffer_frames: 512,
+            headless: true,
+        }
+    }
+}
+
+/// Thread-safe game audio engine managing real-time playback, multi-bus mixing,
+/// fading, spatial sound, and OS output lifecycle.
+pub struct AudioEngine {
+    mixer: Arc<Mutex<Mixer>>,
+    _output: Option<PlatformOutput>,
+    backend: AudioBackend,
+    sample_rate: u32,
+}
+
+impl AudioEngine {
+    /// Opens the system's default audio output device at 48 kHz stereo.
+    pub fn new() -> AudioResult<AudioEngine> {
+        AudioEngine::with_config(AudioConfig::default())
+    }
+
+    /// Initializes an [`AudioEngine`] with explicit [`AudioConfig`] settings.
+    pub fn with_config(config: AudioConfig) -> AudioResult<AudioEngine> {
+        if config.sample_rate < 8_000 || config.sample_rate > 192_000 {
+            return Err(AudioError::InvalidParameter(
+                format!(
+                "sample_rate {} out of supported range [8000, 192000]",
+                config.sample_rate
+            ),
+            ));
+        }
+        if config.buffer_frames < 64 || config.buffer_frames > 16_384 {
+            return Err(AudioError::InvalidParameter(
+                format!(
+                "buffer_frames {} out of supported range [64, 16384]",
+                config.buffer_frames
+            ),
+            ));
+        }
+
+        let mixer = Arc::new(Mutex::new(Mixer::new(config.sample_rate)));
+        if config.headless {
+            return Ok(AudioEngine {
+                mixer,
+                _output: None,
+                backend: AudioBackend::Headless,
+                sample_rate: config.sample_rate,
+            });
+        }
+
+        let (output, backend) =
+            PlatformOutput::open(mixer.clone(), config.sample_rate, config.buffer_frames)?;
+        Ok(AudioEngine {
+            mixer,
+            _output: Some(output),
+            backend,
+            sample_rate: config.sample_rate,
+        })
+    }
+
+    /// Creates a headless [`AudioEngine`] without opening an OS audio device.
+    ///
+    /// Samples can be pulled deterministically via [`AudioEngine::render_offline`].
+    pub fn new_headless(sample_rate: u32) -> AudioEngine {
+        let sr = sample_rate.clamp(8_000, 192_000);
+        AudioEngine {
+            mixer: Arc::new(Mutex::new(Mixer::new(sr))),
+            _output: None,
+            backend: AudioBackend::Headless,
+            sample_rate: sr,
+        }
+    }
+
+    /// Returns the active [`AudioBackend`] driving this engine.
+    #[inline]
+    pub fn backend(&self) -> AudioBackend {
+        self.backend
+    }
+
+    /// Returns the output mixing sample rate in Hz.
+    #[inline]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Plays `sound` immediately on [`BusId::Sfx`] with default options.
+    pub fn play(&self, sound: &SoundData) -> SoundId {
+        self.mixer.lock().unwrap().play(sound)
+    }
+
+    /// Plays `sound` with explicit [`PlayOptions`] (volume, looping, pitch, pan, fade, bus).
+    pub fn play_with(&self, sound: &SoundData, opts: PlayOptions) -> SoundId {
+        self.mixer.lock().unwrap().play_with(sound, opts)
+    }
+
+    /// Streams `stream` incrementally on [`BusId::Music`] (ideal for long BGM tracks).
+    pub fn play_stream(&self, stream: SoundStream) -> SoundId {
+        self.play_stream_with(stream, PlayOptions::music().with_looping(false))
+    }
+
+    /// Streams `stream` incrementally with explicit [`PlayOptions`].
+    ///
+    /// Initial header/frame priming happens before acquiring the real-time mixer lock so
+    /// audio playback never stalls while opening a new stream.
+    pub fn play_stream_with(&self, stream: SoundStream, opts: PlayOptions) -> SoundId {
+        let cursor = StreamCursor::new(stream, &opts);
+        self.mixer
+            .lock()
+            .unwrap()
+            .insert_stream_cursor(cursor, &opts)
+    }
+
+    /// Updates the global 2D listener position (`z = 0`, facing `+y`, right `+x`)
+    /// and refreshes every active emitter voice.
+    pub fn set_listener_2d(&self, position: [f32; 2]) {
+        self.mixer.lock().unwrap().set_listener_2d(position);
+    }
+
+    /// Updates the global 3D listener position and right-axis vector, refreshing every
+    /// active voice bound with [`crate::EmitterParams`].
+    pub fn set_listener_3d(&self, position: [f32; 3], right: [f32; 3]) {
+        self.mixer.lock().unwrap().set_listener_3d(position, right);
+    }
+
+    /// Returns the current global listener position `(x, y, z)`.
+    pub fn listener_position(&self) -> [f32; 3] {
+        self.mixer.lock().unwrap().listener_position()
+    }
+
+    /// Updates the 3D world position of an emitter voice relative to the global listener.
+    pub fn set_emitter_pos(&self, id: SoundId, position: [f32; 3]) {
+        self.mixer.lock().unwrap().set_emitter_pos(id, position);
+    }
+
+    /// Updates the 2D world position of an emitter voice relative to the global listener.
+    pub fn set_emitter_pos_2d(&self, id: SoundId, position: [f32; 2]) {
+        self.mixer.lock().unwrap().set_emitter_pos_2d(id, position);
+    }
+
+    /// Sets the maximum simultaneous voice cap (default `128`, with oldest-SFX voice stealing).
+    pub fn set_max_voices(&self, max_voices: usize) {
+        self.mixer.lock().unwrap().set_max_voices(max_voices);
+    }
+
+    /// Returns the maximum simultaneous voice cap.
+    pub fn max_voices(&self) -> usize {
+        self.mixer.lock().unwrap().max_voices()
+    }
+
+    /// Returns the current [`PlaybackState`] of `id`.
+    pub fn state(&self, id: SoundId) -> PlaybackState {
+        self.mixer.lock().unwrap().state(id)
+    }
+
+    /// Returns the number of currently active voices.
+    pub fn active_voice_count(&self) -> usize {
+        self.mixer.lock().unwrap().active_voice_count()
+    }
+
+    /// Pauses voice `id`.
+    pub fn pause(&self, id: SoundId) {
+        self.mixer.lock().unwrap().pause(id);
+    }
+
+    /// Resumes a paused voice `id`.
+    pub fn resume(&self, id: SoundId) {
+        self.mixer.lock().unwrap().resume(id);
+    }
+
+    /// Immediately stops voice `id`.
+    pub fn stop(&self, id: SoundId) {
+        self.mixer.lock().unwrap().stop(id);
+    }
+
+    /// Smoothly fades voice `id` to silence over `duration_secs` and stops it.
+    pub fn fade_out(&self, id: SoundId, duration_secs: f32) {
+        self.mixer.lock().unwrap().fade_out(id, duration_secs);
+    }
+
+    /// Smoothly updates the linear volume of voice `id`.
+    pub fn set_volume(&self, id: SoundId, volume: f32) {
+        self.mixer.lock().unwrap().set_volume(id, volume);
+    }
+
+    /// Smoothly ramps voice `id`'s volume to `volume` over `duration_secs`.
+    pub fn fade_volume(&self, id: SoundId, volume: f32, duration_secs: f32) {
+        self.mixer
+            .lock()
+            .unwrap()
+            .fade_volume(id, volume, duration_secs);
+    }
+
+    /// Updates the pitch / playback speed multiplier of voice `id`.
+    pub fn set_pitch(&self, id: SoundId, pitch: f32) {
+        self.mixer.lock().unwrap().set_pitch(id, pitch);
+    }
+
+    /// Updates the stereo pan (`-1.0..=1.0`) of voice `id`.
+    pub fn set_pan(&self, id: SoundId, pan: f32) {
+        self.mixer.lock().unwrap().set_pan(id, pan);
+    }
+
+    /// Updates 2D/3D spatial positioning for an active voice `id`.
+    pub fn set_spatial(&self, id: SoundId, spatial: SpatialParams) {
+        self.mixer.lock().unwrap().set_spatial(id, spatial);
+    }
+
+    /// Sets the global master output volume (`BusId::Master`).
+    pub fn set_master_volume(&self, volume: f32) {
+        self.mixer.lock().unwrap().set_master_volume(volume);
+    }
+
+    /// Returns the current master output volume.
+    pub fn master_volume(&self) -> f32 {
+        self.mixer.lock().unwrap().master_volume()
+    }
+
+    /// Sets the linear volume multiplier for `bus`.
+    pub fn set_bus_volume(&self, bus: BusId, volume: f32) {
+        self.mixer.lock().unwrap().set_bus_volume(bus, volume);
+    }
+
+    /// Returns the linear volume multiplier for `bus`.
+    pub fn bus_volume(&self, bus: BusId) -> f32 {
+        self.mixer.lock().unwrap().bus_volume(bus)
+    }
+
+    /// Mutes or unmutes `bus`.
+    pub fn set_bus_muted(&self, bus: BusId, muted: bool) {
+        self.mixer.lock().unwrap().set_bus_muted(bus, muted);
+    }
+
+    /// Returns `true` if `bus` is currently muted.
+    pub fn is_bus_muted(&self, bus: BusId) -> bool {
+        self.mixer.lock().unwrap().is_bus_muted(bus)
+    }
+
+    /// Pauses all voices routed to `bus`.
+    pub fn pause_bus(&self, bus: BusId) {
+        self.mixer.lock().unwrap().pause_bus(bus);
+    }
+
+    /// Resumes all paused voices routed to `bus`.
+    pub fn resume_bus(&self, bus: BusId) {
+        self.mixer.lock().unwrap().resume_bus(bus);
+    }
+
+    /// Stops all voices routed to `bus`.
+    pub fn stop_bus(&self, bus: BusId) {
+        self.mixer.lock().unwrap().stop_bus(bus);
+    }
+
+    /// Stops every active voice across all buses.
+    pub fn stop_all(&self) {
+        self.mixer.lock().unwrap().stop_all();
+    }
+
+    /// Enables or disables the master soft-clipping limiter.
+    pub fn set_soft_limiter(&self, enabled: bool) {
+        self.mixer.lock().unwrap().set_soft_limiter(enabled);
+    }
+
+    /// Renders stereo interleaved `f32` samples offline (useful for headless engines and tests).
+    pub fn render_offline(&self, out: &mut [f32]) {
+        self.mixer.lock().unwrap().render(out);
+    }
+}

@@ -1,0 +1,206 @@
+//! Windows native audio output backend using dynamic `winmm.dll` (`waveOut`).
+
+use std::{
+    mem::transmute,
+    ptr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+    time::Duration,
+};
+
+use crate::{
+    engine::AudioBackend,
+    error::{AudioError, AudioResult},
+    mixer::Mixer,
+};
+
+const WAVE_MAPPER: u32 = 0xFFFF_FFFF;
+const WAVE_FORMAT_PCM: u16 = 1;
+const WHDR_DONE: u32 = 0x0000_0001;
+const BUFFER_COUNT: usize = 3;
+
+extern "C" {
+    fn LoadLibraryA(name: *const u8) -> *mut u8;
+    fn GetProcAddress(module: *mut u8, name: *const u8) -> *mut u8;
+}
+
+#[repr(C)]
+struct WaveFormatEx {
+    w_format_tag: u16,
+    n_channels: u16,
+    n_samples_per_sec: u32,
+    n_avg_bytes_per_sec: u32,
+    n_block_align: u16,
+    w_bits_per_sample: u16,
+    cb_size: u16,
+}
+
+#[repr(C)]
+struct WaveHdr {
+    lp_data: *mut u8,
+    dw_buffer_length: u32,
+    dw_bytes_recorded: u32,
+    dw_user: usize,
+    dw_flags: u32,
+    dw_loops: u32,
+    lp_next: *mut u8,
+    reserved: usize,
+}
+
+pub(crate) struct WindowsOutput {
+    stopping: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl WindowsOutput {
+    pub(crate) fn open(
+        mixer: Arc<Mutex<Mixer>>,
+        sample_rate: u32,
+        buffer_frames: u32,
+    ) -> AudioResult<(WindowsOutput, AudioBackend)> {
+        unsafe {
+            let lib = LoadLibraryA(b"winmm.dll\0".as_ptr());
+            if lib.is_null() {
+                return Err(AudioError::Device("failed to load winmm.dll".to_string()));
+            }
+            let p_open = GetProcAddress(lib, b"waveOutOpen\0".as_ptr());
+            let p_prep = GetProcAddress(lib, b"waveOutPrepareHeader\0".as_ptr());
+            let p_unprep = GetProcAddress(lib, b"waveOutUnprepareHeader\0".as_ptr());
+            let p_write = GetProcAddress(lib, b"waveOutWrite\0".as_ptr());
+            let p_reset = GetProcAddress(lib, b"waveOutReset\0".as_ptr());
+            let p_close = GetProcAddress(lib, b"waveOutClose\0".as_ptr());
+            if p_open.is_null()
+                || p_prep.is_null()
+                || p_unprep.is_null()
+                || p_write.is_null()
+                || p_reset.is_null()
+                || p_close.is_null()
+            {
+                return Err(AudioError::Device(
+                    "missing waveOut symbols in winmm.dll".to_string(),
+                ));
+            }
+
+            let open_fn: extern "C" fn(
+                *mut *mut u8,
+                u32,
+                *const WaveFormatEx,
+                usize,
+                usize,
+                u32,
+            ) -> u32 = transmute(p_open);
+            let prep_fn: extern "C" fn(*mut u8, *mut WaveHdr, u32) -> u32 = transmute(p_prep);
+            let unprep_fn: extern "C" fn(*mut u8, *mut WaveHdr, u32) -> u32 = transmute(p_unprep);
+            let write_fn: extern "C" fn(*mut u8, *mut WaveHdr, u32) -> u32 = transmute(p_write);
+            let reset_fn: extern "C" fn(*mut u8) -> u32 = transmute(p_reset);
+            let close_fn: extern "C" fn(*mut u8) -> u32 = transmute(p_close);
+
+            let fmt = WaveFormatEx {
+                w_format_tag: WAVE_FORMAT_PCM,
+                n_channels: 2,
+                n_samples_per_sec: sample_rate,
+                n_avg_bytes_per_sec: sample_rate * 4,
+                n_block_align: 4,
+                w_bits_per_sample: 16,
+                cb_size: 0,
+            };
+
+            let mut h_out: *mut u8 = ptr::null_mut();
+            let res = open_fn(&mut h_out, WAVE_MAPPER, &fmt, 0, 0, 0);
+            if res != 0 || h_out.is_null() {
+                return Err(AudioError::Device(
+                    format!(
+                    "waveOutOpen failed with MMRESULT {}",
+                    res
+                ),
+                ));
+            }
+
+            let h_addr = h_out as usize;
+            let frames = (buffer_frames as usize).clamp(128, 4096);
+            let stopping = Arc::new(AtomicBool::new(false));
+            let stop_flag = stopping.clone();
+
+            let worker = std::thread::spawn(move || {
+                let handle = h_addr as *mut u8;
+                let samples_per_buf = frames * 2;
+                let bytes_per_buf = (samples_per_buf * 2) as u32;
+                let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
+
+                let mut float_scratch = vec![0.0f32; samples_per_buf];
+                let mut pcm_bufs: Vec<Vec<i16>> = Vec::with_capacity(BUFFER_COUNT);
+                let mut hdrs: Vec<WaveHdr> = Vec::with_capacity(BUFFER_COUNT);
+
+                for _ in 0..BUFFER_COUNT {
+                    let mut buf = vec![0i16; samples_per_buf];
+                    let hdr = WaveHdr {
+                        lp_data: buf.as_mut_ptr() as *mut u8,
+                        dw_buffer_length: bytes_per_buf,
+                        dw_bytes_recorded: 0,
+                        dw_user: 0,
+                        dw_flags: 0,
+                        dw_loops: 0,
+                        lp_next: ptr::null_mut(),
+                        reserved: 0,
+                    };
+                    pcm_bufs.push(buf);
+                    hdrs.push(hdr);
+                }
+
+                for i in 0..BUFFER_COUNT {
+                    let _ = prep_fn(handle, &mut hdrs[i], hdr_size);
+                    let _ = write_fn(handle, &mut hdrs[i], hdr_size);
+                }
+
+                while !stop_flag.load(Ordering::Acquire) {
+                    let mut submitted = false;
+                    for i in 0..BUFFER_COUNT {
+                        if (hdrs[i].dw_flags & WHDR_DONE) != 0 {
+                            if let Ok(mut guard) = mixer.lock() {
+                                guard.render(&mut float_scratch);
+                            } else {
+                                for s in float_scratch.iter_mut() {
+                                    *s = 0.0;
+                                }
+                            }
+                            for (dst, &src) in pcm_bufs[i].iter_mut().zip(float_scratch.iter()) {
+                                *dst = (src.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                            }
+                            let _ = write_fn(handle, &mut hdrs[i], hdr_size);
+                            submitted = true;
+                        }
+                    }
+                    if !submitted {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+
+                let _ = reset_fn(handle);
+                for i in 0..BUFFER_COUNT {
+                    let _ = unprep_fn(handle, &mut hdrs[i], hdr_size);
+                }
+                let _ = close_fn(handle);
+            });
+
+            Ok((
+                WindowsOutput {
+                    stopping,
+                    worker: Some(worker),
+                },
+                AudioBackend::WinMm,
+            ))
+        }
+    }
+}
+
+impl Drop for WindowsOutput {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}

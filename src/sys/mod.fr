@@ -1,0 +1,89 @@
+//! Platform-specific native audio output backend selection.
+
+use std::sync::{Arc, Mutex};
+
+use crate::{engine::AudioBackend, error::AudioResult, mixer::Mixer};
+
+#[cfg(all(target_os = "macos", feature = "playback"))]
+mod macos;
+
+#[cfg(all(target_os = "windows", feature = "playback"))]
+mod windows;
+
+#[cfg(all(target_os = "linux", feature = "playback"))]
+mod linux;
+
+#[cfg(all(target_arch = "wasm32", feature = "playback"))]
+mod web;
+
+pub(crate) struct PlatformOutput {
+    #[cfg(all(target_os = "macos", feature = "playback"))]
+    _inner: macos::MacOsOutput,
+    #[cfg(all(target_os = "windows", feature = "playback"))]
+    _inner: windows::WindowsOutput,
+    #[cfg(all(target_os = "linux", feature = "playback"))]
+    _inner: linux::LinuxOutput,
+    #[cfg(all(target_arch = "wasm32", feature = "playback"))]
+    _inner: web::WebOutput,
+}
+
+impl PlatformOutput {
+    #[cfg(all(target_os = "macos", feature = "playback"))]
+    pub(crate) fn open(
+        mixer: Arc<Mutex<Mixer>>,
+        sample_rate: u32,
+        buffer_frames: u32,
+    ) -> AudioResult<(PlatformOutput, AudioBackend)> {
+        let (inner, backend) = macos::MacOsOutput::open(mixer, sample_rate, buffer_frames)?;
+        Ok((PlatformOutput { _inner: inner }, backend))
+    }
+
+    #[cfg(all(target_os = "windows", feature = "playback"))]
+    pub(crate) fn open(
+        mixer: Arc<Mutex<Mixer>>,
+        sample_rate: u32,
+        buffer_frames: u32,
+    ) -> AudioResult<(PlatformOutput, AudioBackend)> {
+        let (inner, backend) = windows::WindowsOutput::open(mixer, sample_rate, buffer_frames)?;
+        Ok((PlatformOutput { _inner: inner }, backend))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "playback"))]
+    pub(crate) fn open(
+        mixer: Arc<Mutex<Mixer>>,
+        sample_rate: u32,
+        buffer_frames: u32,
+    ) -> AudioResult<(PlatformOutput, AudioBackend)> {
+        let (inner, backend) = linux::LinuxOutput::open(mixer, sample_rate, buffer_frames)?;
+        Ok((PlatformOutput { _inner: inner }, backend))
+    }
+
+    #[cfg(all(target_arch = "wasm32", feature = "playback"))]
+    pub(crate) fn open(
+        mixer: Arc<Mutex<Mixer>>,
+        sample_rate: u32,
+        buffer_frames: u32,
+    ) -> AudioResult<(PlatformOutput, AudioBackend)> {
+        let (inner, backend) = web::WebOutput::open(mixer, sample_rate, buffer_frames)?;
+        Ok((PlatformOutput { _inner: inner }, backend))
+    }
+
+    #[cfg(not(all(
+        feature = "playback",
+        any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux",
+            target_arch = "wasm32",
+        )
+    )))]
+    pub(crate) fn open(
+        _mixer: Arc<Mutex<Mixer>>,
+        _sample_rate: u32,
+        _buffer_frames: u32,
+    ) -> AudioResult<(PlatformOutput, AudioBackend)> {
+        Err(crate::error::AudioError::Unsupported(
+            "native audio playback requires the `playback` feature on a supported OS".to_string(),
+        ))
+    }
+}

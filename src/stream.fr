@@ -1,0 +1,1025 @@
+//! Streaming audio decoders that decompress WAV, QOA, and FLAC frame-by-frame
+//! on demand without expanding entire music tracks into memory.
+
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
+
+use crate::{
+    error::{AudioError, AudioResult},
+    sound::{ChannelLayout, SoundData},
+};
+
+// ---------------------------------------------------------------------------
+// Unified seekable byte source (OS file or compressed in-memory Vec<u8>)
+// ---------------------------------------------------------------------------
+
+enum ByteSource {
+    File(File),
+    Memory { data: Vec<u8>, pos: usize },
+}
+
+impl ByteSource {
+    fn from_path(path: &Path) -> AudioResult<ByteSource> {
+        let file =
+            File::open(path).map_err(|e| AudioError::Io(format!("{}: {}", path.display(), e)))?;
+        Ok(ByteSource::File(file))
+    }
+
+    fn from_bytes(data: Vec<u8>) -> ByteSource {
+        ByteSource::Memory { data, pos: 0 }
+    }
+
+    fn read_some(&mut self, buf: &mut [u8]) -> AudioResult<usize> {
+        match self {
+            ByteSource::File(f) => f
+                .read(buf)
+                .map_err(|e| AudioError::Io(format!("stream read failed: {}", e))),
+            ByteSource::Memory { data, pos } => {
+                if *pos >= data.len() {
+                    return Ok(0);
+                }
+                let avail = (data.len() - *pos).min(buf.len());
+                buf[..avail].copy_from_slice(&data[*pos..(*pos + avail)]);
+                *pos += avail;
+                Ok(avail)
+            }
+        }
+    }
+
+    fn read_exact_or_eof(&mut self, buf: &mut [u8]) -> AudioResult<usize> {
+        let mut total = 0usize;
+        while total < buf.len() {
+            let n = self.read_some(&mut buf[total..])?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        Ok(total)
+    }
+
+    fn seek_to(&mut self, offset: u64) -> AudioResult<()> {
+        match self {
+            ByteSource::File(f) => {
+                f.seek(SeekFrom::Start(offset))
+                    .map_err(|e| AudioError::Io(format!("stream seek failed: {}", e)))?;
+                Ok(())
+            }
+            ByteSource::Memory { data, pos } => {
+                *pos = (offset as usize).min(data.len());
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(any(feature = "wav", feature = "qoa", feature = "flac"))]
+    fn position(&mut self) -> AudioResult<u64> {
+        match self {
+            ByteSource::File(f) => f
+                .stream_position()
+                .map_err(|e| AudioError::Io(format!("stream position failed: {}", e))),
+            ByteSource::Memory { pos, .. } => Ok(*pos as u64),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WAV Streaming Decoder (O(1) seek + 4 KB chunk reads)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "wav")]
+struct WavStreamInner {
+    src: ByteSource,
+    format_tag: u16,
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    bytes_per_frame: usize,
+    data_start: u64,
+    data_len: u64,
+    bytes_read: u64,
+    raw_buf: Vec<u8>,
+}
+
+#[cfg(feature = "wav")]
+impl WavStreamInner {
+    fn open(mut src: ByteSource) -> AudioResult<WavStreamInner> {
+        src.seek_to(0)?;
+        let mut hdr = [0u8; 12];
+        if src.read_exact_or_eof(&mut hdr)? < 12 || &hdr[0..4] != b"RIFF" || &hdr[8..12] != b"WAVE"
+        {
+            return Err(AudioError::InvalidFormat(
+                "missing RIFF/WAVE header".to_string(),
+            ));
+        }
+
+        let mut format_tag = 0u16;
+        let mut channels = 0u16;
+        let mut sample_rate = 0u32;
+        let mut bits_per_sample = 0u16;
+        let mut found_fmt = false;
+        let mut data_info: Option<(u64, u64)> = None;
+
+        loop {
+            let mut chdr = [0u8; 8];
+            if src.read_exact_or_eof(&mut chdr)? < 8 {
+                break;
+            }
+            let chunk_size = u32::from_le_bytes([chdr[4], chdr[5], chdr[6], chdr[7]]) as u64;
+            let body_pos = src.position()?;
+
+            if &chdr[0..4] == b"fmt " {
+                if chunk_size < 16 {
+                    return Err(AudioError::InvalidFormat(
+                        "truncated WAV fmt chunk".to_string(),
+                    ));
+                }
+                let to_read = (chunk_size as usize).min(40);
+                let mut fmt_buf = vec![0u8; to_read];
+                if src.read_exact_or_eof(&mut fmt_buf)? < 16 {
+                    return Err(AudioError::InvalidFormat(
+                        "truncated WAV fmt body".to_string(),
+                    ));
+                }
+                format_tag = u16::from_le_bytes([fmt_buf[0], fmt_buf[1]]);
+                channels = u16::from_le_bytes([fmt_buf[2], fmt_buf[3]]);
+                sample_rate = u32::from_le_bytes([fmt_buf[4], fmt_buf[5], fmt_buf[6], fmt_buf[7]]);
+                bits_per_sample = u16::from_le_bytes([fmt_buf[14], fmt_buf[15]]);
+                if format_tag == 0xFFFE && fmt_buf.len() >= 40 {
+                    format_tag = u16::from_le_bytes([fmt_buf[24], fmt_buf[25]]);
+                }
+                found_fmt = true;
+            } else if &chdr[0..4] == b"data" {
+                data_info = Some((body_pos, chunk_size));
+                if found_fmt {
+                    break;
+                }
+            }
+
+            let next_pos = body_pos + chunk_size + (chunk_size & 1);
+            src.seek_to(next_pos)?;
+        }
+
+        if !found_fmt {
+            return Err(AudioError::InvalidFormat(
+                "WAV stream missing fmt chunk".to_string(),
+            ));
+        }
+        let (data_start, data_len) = data_info.ok_or_else(|| {
+            AudioError::InvalidFormat("WAV stream missing data chunk".to_string())
+        })?;
+        if channels == 0 || sample_rate == 0 {
+            return Err(AudioError::InvalidFormat(
+                "WAV stream has zero channels or sample rate".to_string(),
+            ));
+        }
+        let bytes_per_sample = match (format_tag, bits_per_sample) {
+            (1, 8) => 1usize,
+            (1, 16) => 2,
+            (1, 24) => 3,
+            (1, 32) | (3, 32) => 4,
+            _ => {
+                return Err(AudioError::Unsupported(
+                    format!(
+                    "unsupported WAV stream format {} ({} bits)",
+                    format_tag, bits_per_sample
+                ),
+                ));
+            }
+        };
+        let bytes_per_frame = (channels as usize) * bytes_per_sample;
+        src.seek_to(data_start)?;
+
+        Ok(WavStreamInner {
+            src,
+            format_tag,
+            channels,
+            sample_rate,
+            bits_per_sample,
+            bytes_per_frame,
+            data_start,
+            data_len,
+            bytes_read: 0,
+            raw_buf: vec![0u8; 4096],
+        })
+    }
+
+    fn total_frames(&self) -> Option<u64> {
+        Some(self.data_len / (self.bytes_per_frame as u64))
+    }
+
+    fn seek_frame(&mut self, frame: u64) -> AudioResult<()> {
+        let max_frames = self.data_len / (self.bytes_per_frame as u64);
+        let clamped = frame.min(max_frames);
+        let byte_off = clamped * (self.bytes_per_frame as u64);
+        self.src.seek_to(self.data_start + byte_off)?;
+        self.bytes_read = byte_off;
+        Ok(())
+    }
+
+    fn read_frames(&mut self, out: &mut [f32]) -> usize {
+        let ch = self.channels as usize;
+        let max_frames = out.len() / ch;
+        if max_frames == 0 || self.bytes_read >= self.data_len {
+            return 0;
+        }
+        let rem_bytes = (self.data_len - self.bytes_read) as usize;
+        let max_buf_frames = (self.raw_buf.len() / self.bytes_per_frame).max(1);
+        let frames_to_read = max_frames
+            .min(max_buf_frames)
+            .min(rem_bytes / self.bytes_per_frame);
+        if frames_to_read == 0 {
+            return 0;
+        }
+        let need_bytes = frames_to_read * self.bytes_per_frame;
+        if self.raw_buf.len() < need_bytes {
+            self.raw_buf.resize(need_bytes, 0);
+        }
+        let got = match self.src.read_exact_or_eof(&mut self.raw_buf[..need_bytes]) {
+            Ok(n) => n,
+            Err(_) => return 0,
+        };
+        let got_frames = got / self.bytes_per_frame;
+        self.bytes_read += (got_frames * self.bytes_per_frame) as u64;
+        let sample_count = got_frames * ch;
+
+        match (self.format_tag, self.bits_per_sample) {
+            (1, 8) => {
+                for i in 0..sample_count {
+                    out[i] = ((self.raw_buf[i] as f32) - 128.0) / 128.0;
+                }
+            }
+            (1, 16) => {
+                for i in 0..sample_count {
+                    let s = i16::from_le_bytes([self.raw_buf[i * 2], self.raw_buf[i * 2 + 1]]);
+                    out[i] = (s as f32) / 32768.0;
+                }
+            }
+            (1, 24) => {
+                for i in 0..sample_count {
+                    let b0 = self.raw_buf[i * 3] as i32;
+                    let b1 = (self.raw_buf[i * 3 + 1] as i32) << 8;
+                    let b2 = (self.raw_buf[i * 3 + 2] as i8 as i32) << 16;
+                    out[i] = ((b0 | b1 | b2) as f32) / 8388608.0;
+                }
+            }
+            (1, 32) => {
+                for i in 0..sample_count {
+                    let v = i32::from_le_bytes([
+                        self.raw_buf[i * 4],
+                        self.raw_buf[i * 4 + 1],
+                        self.raw_buf[i * 4 + 2],
+                        self.raw_buf[i * 4 + 3],
+                    ]);
+                    out[i] = ((v as f64) / 2147483648.0) as f32;
+                }
+            }
+            (3, 32) => {
+                for i in 0..sample_count {
+                    out[i] = f32::from_le_bytes([
+                        self.raw_buf[i * 4],
+                        self.raw_buf[i * 4 + 1],
+                        self.raw_buf[i * 4 + 2],
+                        self.raw_buf[i * 4 + 3],
+                    ]);
+                }
+            }
+            _ => return 0,
+        }
+
+        got_frames
+    }
+}
+
+// ---------------------------------------------------------------------------
+// QOA Streaming Decoder (1 frame = up to 5,120 samples decoded on demand)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "qoa")]
+struct QoaStreamInner {
+    src: ByteSource,
+    channels: u16,
+    sample_rate: u32,
+    total_frames: u64,
+    frames_decoded: u64,
+    raw_frame: Vec<u8>,
+    pcm_buf: Vec<f32>,
+    pcm_pos: usize,
+}
+
+#[cfg(feature = "qoa")]
+impl QoaStreamInner {
+    fn open(mut src: ByteSource) -> AudioResult<QoaStreamInner> {
+        src.seek_to(0)?;
+        let mut hdr = [0u8; 16];
+        if src.read_exact_or_eof(&mut hdr)? < 16 || &hdr[0..4] != b"qoaf" {
+            return Err(AudioError::InvalidFormat(
+                "missing QOA `qoaf` header".to_string(),
+            ));
+        }
+        let total_frames = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+        if total_frames == 0 {
+            return Err(AudioError::InvalidFormat(
+                "QOA stream declares zero samples".to_string(),
+            ));
+        }
+        let fh = u64::from_be_bytes([
+            hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+        ]);
+        let channels = ((fh >> 56) & 0xFF) as u16;
+        let sample_rate = ((fh >> 32) & 0x00FF_FFFF) as u32;
+        if channels == 0 || channels > 8 || sample_rate == 0 {
+            return Err(AudioError::InvalidFormat(
+                "invalid QOA channels or sample rate".to_string(),
+            ));
+        }
+        src.seek_to(8)?;
+
+        Ok(QoaStreamInner {
+            src,
+            channels,
+            sample_rate,
+            total_frames,
+            frames_decoded: 0,
+            raw_frame: Vec::with_capacity(8192),
+            pcm_buf: Vec::new(),
+            pcm_pos: 0,
+        })
+    }
+
+    fn seek_frame(&mut self, target: u64) -> AudioResult<()> {
+        let goal = target.min(self.total_frames);
+        self.src.seek_to(8)?;
+        self.frames_decoded = 0;
+        self.pcm_buf.clear();
+        self.pcm_pos = 0;
+
+        // Skip whole QOA frames by reading only their 8-byte headers (zero decoding)
+        while self.frames_decoded < goal {
+            let start_pos = self.src.position()?;
+            let mut fh_bytes = [0u8; 8];
+            if self.src.read_exact_or_eof(&mut fh_bytes)? < 8 {
+                break;
+            }
+            let fh = u64::from_be_bytes(fh_bytes);
+            let f_samples = ((fh >> 16) & 0xFFFF) as u64;
+            let f_size = (fh & 0xFFFF) as u64;
+            if f_samples == 0 || f_size < 8 {
+                break;
+            }
+            if self.frames_decoded + f_samples <= goal {
+                self.src.seek_to(start_pos + f_size)?;
+                self.frames_decoded += f_samples;
+            } else {
+                // Target lies inside this QOA frame: decode just this frame and advance cursor
+                self.src.seek_to(start_pos)?;
+                let skip_in_frame = (goal - self.frames_decoded) as usize;
+                if self.refill_frame() {
+                    let ch = self.channels as usize;
+                    self.pcm_pos = (skip_in_frame * ch).min(self.pcm_buf.len());
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn refill_frame(&mut self) -> bool {
+        if self.frames_decoded >= self.total_frames {
+            return false;
+        }
+        let mut fh_bytes = [0u8; 8];
+        let got_hdr = match self.src.read_exact_or_eof(&mut fh_bytes) {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        if got_hdr < 8 {
+            return false;
+        }
+        let fh = u64::from_be_bytes(fh_bytes);
+        let f_size = (fh & 0xFFFF) as usize;
+        if f_size < 8 {
+            return false;
+        }
+        self.raw_frame.clear();
+        self.raw_frame.resize(f_size, 0);
+        self.raw_frame[..8].copy_from_slice(&fh_bytes);
+        let payload = f_size - 8;
+        let got_body = match self.src.read_exact_or_eof(&mut self.raw_frame[8..f_size]) {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        if got_body < payload {
+            return false;
+        }
+
+        self.pcm_buf.clear();
+        self.pcm_pos = 0;
+        match crate::codec::qoa::decode_qoa_frame(
+            &self.raw_frame,
+            self.channels as usize,
+            self.sample_rate,
+            &mut self.pcm_buf,
+        ) {
+            Ok(decoded_frames) => {
+                let rem = (self.total_frames - self.frames_decoded) as usize;
+                let kept = decoded_frames.min(rem);
+                self.pcm_buf.truncate(kept * (self.channels as usize));
+                self.frames_decoded += kept as u64;
+                kept > 0
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn read_frames(&mut self, out: &mut [f32]) -> usize {
+        let ch = self.channels as usize;
+        let target_frames = out.len() / ch;
+        let mut written = 0usize;
+
+        while written < target_frames {
+            let avail_samples = self.pcm_buf.len().saturating_sub(self.pcm_pos);
+            if avail_samples < ch {
+                if !self.refill_frame() {
+                    break;
+                }
+                continue;
+            }
+            let avail_frames = avail_samples / ch;
+            let take = (target_frames - written).min(avail_frames);
+            let s_count = take * ch;
+            out[(written * ch)..((written + take) * ch)]
+                .copy_from_slice(&self.pcm_buf[self.pcm_pos..(self.pcm_pos + s_count)]);
+            self.pcm_pos += s_count;
+            written += take;
+        }
+        written
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FLAC Streaming Decoder (rolling cursor buffer, total_samples aware)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "flac")]
+struct FlacStreamInner {
+    src: ByteSource,
+    channels: u16,
+    sample_rate: u32,
+    bps: u32,
+    total_frames: Option<u64>,
+    frames_decoded: u64,
+    first_frame_offset: u64,
+    in_buf: Vec<u8>,
+    in_pos: usize,
+    eof: bool,
+    ch_bufs: Vec<Vec<i32>>,
+    pcm_buf: Vec<f32>,
+    pcm_pos: usize,
+}
+
+#[cfg(feature = "flac")]
+impl FlacStreamInner {
+    fn open(mut src: ByteSource) -> AudioResult<FlacStreamInner> {
+        src.seek_to(0)?;
+        let mut magic = [0u8; 4];
+        if src.read_exact_or_eof(&mut magic)? < 4 || &magic != b"fLaC" {
+            return Err(AudioError::InvalidFormat(
+                "missing FLAC `fLaC` marker".to_string(),
+            ));
+        }
+
+        let mut stream_sr = 0u32;
+        let mut stream_ch = 0u16;
+        let mut stream_bps = 0u32;
+        let mut total_samples = 0u64;
+        let mut found_si = false;
+
+        loop {
+            let mut bhdr = [0u8; 4];
+            if src.read_exact_or_eof(&mut bhdr)? < 4 {
+                return Err(AudioError::InvalidFormat(
+                    "truncated FLAC metadata block header".to_string(),
+                ));
+            }
+            let is_last = (bhdr[0] & 0x80) != 0;
+            let bty = bhdr[0] & 0x7F;
+            let blen = ((bhdr[1] as usize) << 16) | ((bhdr[2] as usize) << 8) | (bhdr[3] as usize);
+            let body_pos = src.position()?;
+
+            if bty == 0 {
+                if blen < 18 {
+                    return Err(AudioError::InvalidFormat(
+                        "invalid FLAC STREAMINFO length".to_string(),
+                    ));
+                }
+                let mut si = [0u8; 18];
+                if src.read_exact_or_eof(&mut si)? < 18 {
+                    return Err(AudioError::InvalidFormat(
+                        "truncated FLAC STREAMINFO".to_string(),
+                    ));
+                }
+                let b10 = si[10] as u32;
+                let b11 = si[11] as u32;
+                let b12 = si[12] as u32;
+                let b13 = si[13] as u32;
+                stream_sr = (b10 << 12) | (b11 << 4) | (b12 >> 4);
+                stream_ch = (((b12 >> 1) & 0x07) + 1) as u16;
+                stream_bps = (((b12 & 0x01) << 4) | (b13 >> 4)) + 1;
+                total_samples = (((si[13] as u64) & 0x0F) << 32)
+                    | ((si[14] as u64) << 24)
+                    | ((si[15] as u64) << 16)
+                    | ((si[16] as u64) << 8)
+                    | (si[17] as u64);
+                found_si = true;
+            }
+
+            src.seek_to(body_pos + (blen as u64))?;
+            if is_last {
+                break;
+            }
+        }
+
+        if !found_si || stream_sr == 0 || stream_ch == 0 {
+            return Err(AudioError::InvalidFormat(
+                "FLAC stream missing valid STREAMINFO".to_string(),
+            ));
+        }
+
+        let first_frame_offset = src.position()?;
+        let total_frames = if total_samples > 0 {
+            Some(total_samples)
+        } else {
+            None
+        };
+
+        Ok(FlacStreamInner {
+            src,
+            channels: stream_ch,
+            sample_rate: stream_sr,
+            bps: stream_bps,
+            total_frames,
+            frames_decoded: 0,
+            first_frame_offset,
+            in_buf: Vec::with_capacity(32_768),
+            in_pos: 0,
+            eof: false,
+            ch_bufs: vec![Vec::new(); stream_ch as usize],
+            pcm_buf: Vec::new(),
+            pcm_pos: 0,
+        })
+    }
+
+    fn seek_frame(&mut self, target: u64) -> AudioResult<()> {
+        self.src.seek_to(self.first_frame_offset)?;
+        self.in_buf.clear();
+        self.in_pos = 0;
+        self.eof = false;
+        self.frames_decoded = 0;
+        self.pcm_buf.clear();
+        self.pcm_pos = 0;
+
+        let ch = self.channels as usize;
+        let mut skipped = 0u64;
+        while skipped < target {
+            if !self.refill_frame() {
+                break;
+            }
+            let block_frames = (self.pcm_buf.len() / ch) as u64;
+            if skipped + block_frames <= target {
+                skipped += block_frames;
+                self.pcm_pos = self.pcm_buf.len();
+            } else {
+                let offset = (target - skipped) as usize;
+                self.pcm_pos = offset * ch;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn pull_input(&mut self, min_avail: usize) {
+        let avail = self.in_buf.len().saturating_sub(self.in_pos);
+        if self.eof || avail >= min_avail {
+            return;
+        }
+        // Compact only when cursor has moved significantly, avoiding per-frame memmove
+        if self.in_pos >= 8192 || (self.in_pos > 0 && avail == 0) {
+            self.in_buf.drain(..self.in_pos);
+            self.in_pos = 0;
+        }
+        let mut tmp = [0u8; 8192];
+        while self.in_buf.len().saturating_sub(self.in_pos) < min_avail {
+            let need = (min_avail - self.in_buf.len().saturating_sub(self.in_pos)).min(tmp.len());
+            match self.src.read_some(&mut tmp[..need]) {
+                Ok(0) => {
+                    self.eof = true;
+                    break;
+                }
+                Ok(n) => self.in_buf.extend_from_slice(&tmp[..n]),
+                Err(_) => {
+                    self.eof = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn refill_frame(&mut self) -> bool {
+        if let Some(total) = self.total_frames {
+            if self.frames_decoded >= total {
+                return false;
+            }
+        }
+
+        let mut window = 16_384usize;
+        loop {
+            self.pull_input(window);
+            let slice = &self.in_buf[self.in_pos..];
+            if slice.is_empty() {
+                return false;
+            }
+
+            self.pcm_buf.clear();
+            self.pcm_pos = 0;
+            match crate::codec::flac::decode_flac_frame(
+                slice,
+                self.sample_rate,
+                self.channels,
+                self.bps,
+                &mut self.ch_bufs,
+                &mut self.pcm_buf,
+            ) {
+                Ok(consumed) if consumed > 0 => {
+                    self.in_pos += consumed;
+                    let ch = self.channels as usize;
+                    let decoded_frames = (self.pcm_buf.len() / ch) as u64;
+                    if let Some(total) = self.total_frames {
+                        let rem = total.saturating_sub(self.frames_decoded);
+                        let kept = decoded_frames.min(rem);
+                        self.pcm_buf.truncate((kept as usize) * ch);
+                        self.frames_decoded += kept;
+                    } else {
+                        self.frames_decoded += decoded_frames;
+                    }
+                    return !self.pcm_buf.is_empty();
+                }
+                Ok(_) => return false,
+                Err(_) => {
+                    if self.eof || window >= 262_144 {
+                        self.in_buf.clear();
+                        self.in_pos = 0;
+                        return false;
+                    }
+                    window *= 2;
+                }
+            }
+        }
+    }
+
+    fn read_frames(&mut self, out: &mut [f32]) -> usize {
+        let ch = self.channels as usize;
+        let target_frames = out.len() / ch;
+        let mut written = 0usize;
+
+        while written < target_frames {
+            let avail_samples = self.pcm_buf.len().saturating_sub(self.pcm_pos);
+            if avail_samples < ch {
+                if !self.refill_frame() {
+                    break;
+                }
+                continue;
+            }
+            let avail_frames = avail_samples / ch;
+            let take = (target_frames - written).min(avail_frames);
+            let s_count = take * ch;
+            out[(written * ch)..((written + take) * ch)]
+                .copy_from_slice(&self.pcm_buf[self.pcm_pos..(self.pcm_pos + s_count)]);
+            self.pcm_pos += s_count;
+            written += take;
+        }
+        written
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal StreamDecoder trait (clean dynamic dispatch across enabled codecs)
+// ---------------------------------------------------------------------------
+
+trait StreamDecoder: Send {
+    fn sample_rate(&self) -> u32;
+    fn channels(&self) -> u16;
+    fn total_frames(&self) -> Option<u64>;
+    fn seek_frame(&mut self, frame: u64) -> AudioResult<()>;
+    fn read_frames(&mut self, out: &mut [f32]) -> usize;
+}
+
+#[cfg(feature = "wav")]
+impl StreamDecoder for WavStreamInner {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+    fn total_frames(&self) -> Option<u64> {
+        WavStreamInner::total_frames(self)
+    }
+    fn seek_frame(&mut self, frame: u64) -> AudioResult<()> {
+        WavStreamInner::seek_frame(self, frame)
+    }
+    fn read_frames(&mut self, out: &mut [f32]) -> usize {
+        WavStreamInner::read_frames(self, out)
+    }
+}
+
+#[cfg(feature = "qoa")]
+impl StreamDecoder for QoaStreamInner {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+    fn total_frames(&self) -> Option<u64> {
+        Some(self.total_frames)
+    }
+    fn seek_frame(&mut self, frame: u64) -> AudioResult<()> {
+        QoaStreamInner::seek_frame(self, frame)
+    }
+    fn read_frames(&mut self, out: &mut [f32]) -> usize {
+        QoaStreamInner::read_frames(self, out)
+    }
+}
+
+#[cfg(feature = "flac")]
+impl StreamDecoder for FlacStreamInner {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+    fn total_frames(&self) -> Option<u64> {
+        self.total_frames
+    }
+    fn seek_frame(&mut self, frame: u64) -> AudioResult<()> {
+        FlacStreamInner::seek_frame(self, frame)
+    }
+    fn read_frames(&mut self, out: &mut [f32]) -> usize {
+        FlacStreamInner::read_frames(self, out)
+    }
+}
+
+struct MemoryStreamInner {
+    sound: SoundData,
+    frame_pos: usize,
+}
+
+impl StreamDecoder for MemoryStreamInner {
+    fn sample_rate(&self) -> u32 {
+        self.sound.sample_rate()
+    }
+    fn channels(&self) -> u16 {
+        self.sound.channels()
+    }
+    fn total_frames(&self) -> Option<u64> {
+        Some(self.sound.frame_count() as u64)
+    }
+    fn seek_frame(&mut self, frame: u64) -> AudioResult<()> {
+        self.frame_pos = (frame as usize).min(self.sound.frame_count());
+        Ok(())
+    }
+    fn read_frames(&mut self, out: &mut [f32]) -> usize {
+        let ch = self.sound.channels() as usize;
+        let total = self.sound.frame_count();
+        if self.frame_pos >= total {
+            return 0;
+        }
+        let take = (out.len() / ch).min(total - self.frame_pos);
+        let src = self.sound.samples();
+        let start = self.frame_pos * ch;
+        let count = take * ch;
+        out[..count].copy_from_slice(&src[start..(start + count)]);
+        self.frame_pos += take;
+        take
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public SoundStream API
+// ---------------------------------------------------------------------------
+
+/// Incremental, low-memory audio stream decoded on demand (WAV, QOA, or FLAC).
+///
+/// Unlike [`SoundData`], which decodes an entire audio file into RAM up front,
+/// `SoundStream` keeps only a small rolling frame buffer (a few kilobytes) in memory,
+/// making it ideal for long background music (BGM) and ambient tracks.
+///
+/// # Example
+/// ```fero
+/// use audio::{Mixer, PlayOptions, SoundData, SoundStream, codec::wav::encode_wav_pcm16};
+///
+/// let clip = SoundData::new(vec![0.4; 960], 48_000, 2).unwrap();
+/// let wav_bytes = encode_wav_pcm16(&clip);
+/// let stream = SoundStream::from_bytes(wav_bytes).unwrap();
+///
+/// let mut mixer = Mixer::new(48_000);
+/// mixer.play_stream_with(stream, PlayOptions::music());
+/// let mut out = vec![0.0f32; 256];
+/// mixer.render(&mut out);
+/// assert!(out[0] > 0.2);
+/// ```
+pub struct SoundStream {
+    inner: Box<dyn StreamDecoder>,
+}
+
+impl SoundStream {
+    /// Opens an audio file on disk and auto-detects WAV, QOA, or FLAC for streaming playback.
+    pub fn from_file<P: AsRef<Path>>(path: P) -> AudioResult<SoundStream> {
+        let mut src = ByteSource::from_path(path.as_ref())?;
+        SoundStream::open_auto(&mut src)
+    }
+
+    /// Creates a streaming decoder over owned compressed audio bytes (WAV, QOA, or FLAC)
+    /// without expanding the entire track to `f32`.
+    pub fn from_bytes(bytes: Vec<u8>) -> AudioResult<SoundStream> {
+        let mut src = ByteSource::from_bytes(bytes);
+        SoundStream::open_auto(&mut src)
+    }
+
+    /// Opens a RIFF/WAVE file on disk for chunked streaming playback.
+    #[cfg(feature = "wav")]
+    pub fn from_wav_file<P: AsRef<Path>>(path: P) -> AudioResult<SoundStream> {
+        let src = ByteSource::from_path(path.as_ref())?;
+        Ok(SoundStream {
+            inner: Box::new(WavStreamInner::open(src)?),
+        })
+    }
+
+    /// Creates a chunked WAV stream from owned RIFF/WAVE bytes.
+    #[cfg(feature = "wav")]
+    pub fn from_wav_bytes(bytes: Vec<u8>) -> AudioResult<SoundStream> {
+        let src = ByteSource::from_bytes(bytes);
+        Ok(SoundStream {
+            inner: Box::new(WavStreamInner::open(src)?),
+        })
+    }
+
+    /// Opens a QOA file on disk for frame-by-frame streaming playback.
+    #[cfg(feature = "qoa")]
+    pub fn from_qoa_file<P: AsRef<Path>>(path: P) -> AudioResult<SoundStream> {
+        let src = ByteSource::from_path(path.as_ref())?;
+        Ok(SoundStream {
+            inner: Box::new(QoaStreamInner::open(src)?),
+        })
+    }
+
+    /// Creates a frame-by-frame QOA stream from owned QOA bytes.
+    #[cfg(feature = "qoa")]
+    pub fn from_qoa_bytes(bytes: Vec<u8>) -> AudioResult<SoundStream> {
+        let src = ByteSource::from_bytes(bytes);
+        Ok(SoundStream {
+            inner: Box::new(QoaStreamInner::open(src)?),
+        })
+    }
+
+    /// Opens a lossless FLAC file on disk for frame-by-frame streaming playback.
+    #[cfg(feature = "flac")]
+    pub fn from_flac_file<P: AsRef<Path>>(path: P) -> AudioResult<SoundStream> {
+        let src = ByteSource::from_path(path.as_ref())?;
+        Ok(SoundStream {
+            inner: Box::new(FlacStreamInner::open(src)?),
+        })
+    }
+
+    /// Creates a frame-by-frame FLAC stream from owned FLAC bytes.
+    #[cfg(feature = "flac")]
+    pub fn from_flac_bytes(bytes: Vec<u8>) -> AudioResult<SoundStream> {
+        let src = ByteSource::from_bytes(bytes);
+        Ok(SoundStream {
+            inner: Box::new(FlacStreamInner::open(src)?),
+        })
+    }
+
+    /// Wraps an already-decoded [`SoundData`] clip as a [`SoundStream`].
+    pub fn from_sound_data(sound: SoundData) -> SoundStream {
+        SoundStream {
+            inner: Box::new(MemoryStreamInner {
+                sound,
+                frame_pos: 0,
+            }),
+        }
+    }
+
+    fn open_auto(src: &mut ByteSource) -> AudioResult<SoundStream> {
+        let mut magic = [0u8; 12];
+        let got = src.read_exact_or_eof(&mut magic)?;
+        src.seek_to(0)?;
+        let owned = std::mem::replace(src, ByteSource::from_bytes(Vec::new()));
+
+        if got >= 12 && &magic[0..4] == b"RIFF" && &magic[8..12] == b"WAVE" {
+            return open_wav_stream(owned);
+        }
+        if got >= 4 && &magic[0..4] == b"qoaf" {
+            return open_qoa_stream(owned);
+        }
+        if got >= 4 && &magic[0..4] == b"fLaC" {
+            return open_flac_stream(owned);
+        }
+        Err(AudioError::InvalidFormat(
+            "unrecognized audio stream header (expected WAV, QOA, or FLAC)".to_string(),
+        ))
+    }
+
+    /// Returns the stream's native sample rate in Hz.
+    pub fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    /// Returns the number of interleaved audio channels.
+    pub fn channels(&self) -> u16 {
+        self.inner.channels()
+    }
+
+    /// Returns the stream's [`ChannelLayout`].
+    pub fn channel_layout(&self) -> ChannelLayout {
+        match self.channels() {
+            1 => ChannelLayout::Mono,
+            2 => ChannelLayout::Stereo,
+            n => ChannelLayout::Multi(n),
+        }
+    }
+
+    /// Returns the total frame count if declared by the container header.
+    pub fn total_frames(&self) -> Option<u64> {
+        self.inner.total_frames()
+    }
+
+    /// Returns the total playback duration in seconds if known from the header.
+    pub fn duration_secs(&self) -> Option<f64> {
+        self.total_frames()
+            .map(|n| (n as f64) / (self.sample_rate() as f64))
+    }
+
+    /// Seeks the stream to an exact multi-channel frame index.
+    pub fn seek_frame(&mut self, frame: u64) -> AudioResult<()> {
+        self.inner.seek_frame(frame)
+    }
+
+    /// Rewinds the stream back to frame 0 (convenience wrapper around [`SoundStream::seek_frame`]).
+    pub fn rewind(&mut self) -> AudioResult<()> {
+        self.inner.seek_frame(0)
+    }
+
+    /// Decodes the next batch of interleaved `f32` frames into `out` and returns the
+    /// number of multi-channel frames written (`0` indicates end-of-stream).
+    pub fn read_frames(&mut self, out: &mut [f32]) -> usize {
+        self.inner.read_frames(out)
+    }
+}
+
+#[cfg(feature = "wav")]
+fn open_wav_stream(src: ByteSource) -> AudioResult<SoundStream> {
+    Ok(SoundStream {
+        inner: Box::new(WavStreamInner::open(src)?),
+    })
+}
+
+#[cfg(not(feature = "wav"))]
+fn open_wav_stream(_src: ByteSource) -> AudioResult<SoundStream> {
+    Err(AudioError::Unsupported(
+        "WAV streaming requires the `wav` feature".to_string(),
+    ))
+}
+
+#[cfg(feature = "qoa")]
+fn open_qoa_stream(src: ByteSource) -> AudioResult<SoundStream> {
+    Ok(SoundStream {
+        inner: Box::new(QoaStreamInner::open(src)?),
+    })
+}
+
+#[cfg(not(feature = "qoa"))]
+fn open_qoa_stream(_src: ByteSource) -> AudioResult<SoundStream> {
+    Err(AudioError::Unsupported(
+        "QOA streaming requires the `qoa` feature".to_string(),
+    ))
+}
+
+#[cfg(feature = "flac")]
+fn open_flac_stream(src: ByteSource) -> AudioResult<SoundStream> {
+    Ok(SoundStream {
+        inner: Box::new(FlacStreamInner::open(src)?),
+    })
+}
+
+#[cfg(not(feature = "flac"))]
+fn open_flac_stream(_src: ByteSource) -> AudioResult<SoundStream> {
+    Err(AudioError::Unsupported(
+        "FLAC streaming requires the `flac` feature".to_string(),
+    ))
+}

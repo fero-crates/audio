@@ -1,0 +1,52 @@
+//! Browser Web Audio API backend for `js-wasm32`.
+
+use std::sync::{Arc, Mutex};
+
+use crate::{
+    engine::AudioBackend,
+    error::{AudioError, AudioResult},
+    mixer::Mixer,
+};
+
+extern "C" {
+    fn fero_web_audio_open(sample_rate: u32, buffer_frames: u32) -> i32;
+    fn fero_web_audio_close(handle: i32);
+}
+
+pub(crate) struct WebOutput {
+    handle: i32,
+    _mixer: Arc<Mutex<Mixer>>,
+}
+
+impl WebOutput {
+    pub(crate) fn open(
+        mixer: Arc<Mutex<Mixer>>,
+        sample_rate: u32,
+        buffer_frames: u32,
+    ) -> AudioResult<(WebOutput, AudioBackend)> {
+        let handle = unsafe { fero_web_audio_open(sample_rate, buffer_frames) };
+        if handle < 0 {
+            return Err(AudioError::Device(
+                "browser AudioContext initialization failed".to_string(),
+            ));
+        }
+        Ok((
+            WebOutput {
+                handle,
+                _mixer: mixer,
+            },
+            AudioBackend::WebAudio,
+        ))
+    }
+}
+
+impl Drop for WebOutput {
+    fn drop(&mut self) {
+        if self.handle >= 0 {
+            unsafe {
+                fero_web_audio_close(self.handle);
+            }
+            self.handle = -1;
+        }
+    }
+}

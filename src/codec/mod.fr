@@ -1,0 +1,70 @@
+//! Pure-Fero audio container decoders and encoders (WAV, QOA, FLAC).
+
+use crate::{
+    error::{AudioError, AudioResult},
+    sound::SoundData,
+};
+
+/// RIFF/WAVE PCM and IEEE Float decoder and encoder.
+#[cfg(feature = "wav")]
+pub mod wav;
+
+/// Quite OK Audio (QOA) lossy audio decoder and encoder (~5× compression).
+#[cfg(feature = "qoa")]
+pub mod qoa;
+
+/// Free Lossless Audio Codec (FLAC) stream decoder.
+#[cfg(feature = "flac")]
+pub mod flac;
+
+#[cfg(feature = "wav")]
+fn dispatch_wav(bytes: &[u8]) -> AudioResult<SoundData> {
+    wav::decode_wav(bytes)
+}
+
+#[cfg(not(feature = "wav"))]
+fn dispatch_wav(_bytes: &[u8]) -> AudioResult<SoundData> {
+    Err(AudioError::Unsupported(
+        "WAV decoding requires the `wav` feature".to_string(),
+    ))
+}
+
+#[cfg(feature = "qoa")]
+fn dispatch_qoa(bytes: &[u8]) -> AudioResult<SoundData> {
+    qoa::decode_qoa(bytes)
+}
+
+#[cfg(not(feature = "qoa"))]
+fn dispatch_qoa(_bytes: &[u8]) -> AudioResult<SoundData> {
+    Err(AudioError::Unsupported(
+        "QOA decoding requires the `qoa` feature".to_string(),
+    ))
+}
+
+#[cfg(feature = "flac")]
+fn dispatch_flac(bytes: &[u8]) -> AudioResult<SoundData> {
+    flac::decode_flac(bytes)
+}
+
+#[cfg(not(feature = "flac"))]
+fn dispatch_flac(_bytes: &[u8]) -> AudioResult<SoundData> {
+    Err(AudioError::Unsupported(
+        "FLAC decoding requires the `flac` feature".to_string(),
+    ))
+}
+
+/// Sniffs the container magic header and decodes WAV, QOA, or FLAC audio bytes.
+pub fn decode(bytes: &[u8]) -> AudioResult<SoundData> {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return dispatch_wav(bytes);
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"qoaf" {
+        return dispatch_qoa(bytes);
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"fLaC" {
+        return dispatch_flac(bytes);
+    }
+    Err(AudioError::InvalidFormat(
+        "unrecognized audio container header (expected WAV, QOA, or FLAC)".to_string(),
+    ))
+}

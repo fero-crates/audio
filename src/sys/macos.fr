@@ -1,0 +1,266 @@
+//! macOS native audio output backend using `AudioToolbox.framework` (`AudioQueue`).
+
+use std::{
+    mem::transmute,
+    ptr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use crate::{
+    engine::AudioBackend,
+    error::{AudioError, AudioResult},
+    mixer::Mixer,
+};
+
+const RTLD_LAZY: i32 = 0x1;
+const K_AUDIO_FORMAT_LINEAR_PCM: u32 = 0x6C70_636D; // "lpcm"
+const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
+const K_AUDIO_FORMAT_FLAG_IS_PACKED: u32 = 1 << 3;
+const BUFFER_COUNT: usize = 3;
+
+extern "C" {
+    fn dlopen(path: *const u8, mode: i32) -> *mut u8;
+    fn dlsym(handle: *mut u8, symbol: *const u8) -> *mut u8;
+}
+
+#[repr(C)]
+struct AudioStreamBasicDescription {
+    m_sample_rate: f64,
+    m_format_id: u32,
+    m_format_flags: u32,
+    m_bytes_per_packet: u32,
+    m_frames_per_packet: u32,
+    m_bytes_per_frame: u32,
+    m_channels_per_frame: u32,
+    m_bits_per_channel: u32,
+    m_reserved: u32,
+}
+
+#[repr(C)]
+struct AudioQueueBuffer {
+    m_audio_data_bytes_capacity: u32,
+    m_audio_data: *mut u8,
+    m_audio_data_byte_size: u32,
+    m_user_data: *mut u8,
+    m_packet_description_capacity: u32,
+    m_packet_descriptions: *mut u8,
+    m_packet_description_count: u32,
+}
+
+type FnAqEnqueueBuf = extern "C" fn(*mut u8, *mut AudioQueueBuffer, u32, *const u8) -> i32;
+type FnAqStop = extern "C" fn(*mut u8, u8) -> i32;
+type FnAqDispose = extern "C" fn(*mut u8, u8) -> i32;
+
+struct CallbackContext {
+    mixer: Arc<Mutex<Mixer>>,
+    frames_per_buffer: usize,
+    stopping: AtomicBool,
+    enqueue_fn: FnAqEnqueueBuf,
+}
+
+extern "C" fn audio_queue_callback(user_data: *mut u8, queue: *mut u8, buf: *mut AudioQueueBuffer) {
+    if user_data.is_null() || queue.is_null() || buf.is_null() {
+        return;
+    }
+    unsafe {
+        let ctx = &*(user_data as *const CallbackContext);
+        if ctx.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        let sample_count = ctx.frames_per_buffer * 2;
+        let byte_len = (sample_count * 4) as u32;
+        if (*buf).m_audio_data.is_null() || (*buf).m_audio_data_bytes_capacity < byte_len {
+            return;
+        }
+        let samples = std::slice::from_raw_parts_mut((*buf).m_audio_data as *mut f32, sample_count);
+        if let Ok(mut guard) = ctx.mixer.lock() {
+            guard.render(samples);
+        } else {
+            for s in samples.iter_mut() {
+                *s = 0.0;
+            }
+        }
+        (*buf).m_audio_data_byte_size = byte_len;
+        let _ = (ctx.enqueue_fn)(queue, buf, 0, ptr::null());
+    }
+}
+
+pub(crate) struct MacOsOutput {
+    queue: *mut u8,
+    ctx_ptr: *mut CallbackContext,
+    stop_fn: FnAqStop,
+    dispose_fn: FnAqDispose,
+}
+
+impl MacOsOutput {
+    pub(crate) fn open(
+        mixer: Arc<Mutex<Mixer>>,
+        sample_rate: u32,
+        buffer_frames: u32,
+    ) -> AudioResult<(MacOsOutput, AudioBackend)> {
+        unsafe {
+            let lib = dlopen(
+                b"/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox\0".as_ptr(),
+                RTLD_LAZY,
+            );
+            if lib.is_null() {
+                return Err(AudioError::Device(
+                    "failed to load AudioToolbox.framework".to_string(),
+                ));
+            }
+
+            let p_new = dlsym(lib, b"AudioQueueNewOutput\0".as_ptr());
+            let p_alloc = dlsym(lib, b"AudioQueueAllocateBuffer\0".as_ptr());
+            let p_enq = dlsym(lib, b"AudioQueueEnqueueBuffer\0".as_ptr());
+            let p_start = dlsym(lib, b"AudioQueueStart\0".as_ptr());
+            let p_stop = dlsym(lib, b"AudioQueueStop\0".as_ptr());
+            let p_disp = dlsym(lib, b"AudioQueueDispose\0".as_ptr());
+
+            if p_new.is_null()
+                || p_alloc.is_null()
+                || p_enq.is_null()
+                || p_start.is_null()
+                || p_stop.is_null()
+                || p_disp.is_null()
+            {
+                return Err(AudioError::Device(
+                    "missing required AudioQueue symbols in AudioToolbox.framework".to_string(),
+                ));
+            }
+
+            let new_fn: extern "C" fn(
+                *const AudioStreamBasicDescription,
+                extern "C" fn(*mut u8, *mut u8, *mut AudioQueueBuffer),
+                *mut u8,
+                *mut u8,
+                *mut u8,
+                u32,
+                *mut *mut u8,
+            ) -> i32 = transmute(p_new);
+            let alloc_fn: extern "C" fn(*mut u8, u32, *mut *mut AudioQueueBuffer) -> i32 =
+                transmute(p_alloc);
+            let enqueue_fn: FnAqEnqueueBuf = transmute(p_enq);
+            let start_fn: extern "C" fn(*mut u8, *const u8) -> i32 = transmute(p_start);
+            let stop_fn: FnAqStop = transmute(p_stop);
+            let dispose_fn: FnAqDispose = transmute(p_disp);
+
+            let frames = (buffer_frames as usize).clamp(128, 4096);
+            let byte_size = (frames * 2 * 4) as u32;
+            let desc = AudioStreamBasicDescription {
+                m_sample_rate: sample_rate as f64,
+                m_format_id: K_AUDIO_FORMAT_LINEAR_PCM,
+                m_format_flags: K_AUDIO_FORMAT_FLAG_IS_FLOAT | K_AUDIO_FORMAT_FLAG_IS_PACKED,
+                m_bytes_per_packet: 8,
+                m_frames_per_packet: 1,
+                m_bytes_per_frame: 8,
+                m_channels_per_frame: 2,
+                m_bits_per_channel: 32,
+                m_reserved: 0,
+            };
+
+            let ctx = Box::new(CallbackContext {
+                mixer,
+                frames_per_buffer: frames,
+                stopping: AtomicBool::new(false),
+                enqueue_fn,
+            });
+            let ctx_ptr = Box::into_raw(ctx);
+
+            let mut queue: *mut u8 = ptr::null_mut();
+            let status = new_fn(
+                &desc,
+                audio_queue_callback,
+                ctx_ptr as *mut u8,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                &mut queue,
+            );
+            if status != 0 || queue.is_null() {
+                let _ = Box::from_raw(ctx_ptr);
+                return Err(AudioError::Device(
+                    format!(
+                    "AudioQueueNewOutput failed with OSStatus {}",
+                    status
+                ),
+                ));
+            }
+
+            // Prime triple buffers with silence and enqueue them before starting playback
+            for _ in 0..BUFFER_COUNT {
+                let mut buf: *mut AudioQueueBuffer = ptr::null_mut();
+                let a_status = alloc_fn(queue, byte_size, &mut buf);
+                if a_status != 0 || buf.is_null() {
+                    let _ = dispose_fn(queue, 1);
+                    let _ = Box::from_raw(ctx_ptr);
+                    return Err(AudioError::Device(
+                        format!(
+                        "AudioQueueAllocateBuffer failed with OSStatus {}",
+                        a_status
+                    ),
+                    ));
+                }
+                let slice = std::slice::from_raw_parts_mut((*buf).m_audio_data, byte_size as usize);
+                for b in slice.iter_mut() {
+                    *b = 0;
+                }
+                (*buf).m_audio_data_byte_size = byte_size;
+                let e_status = enqueue_fn(queue, buf, 0, ptr::null());
+                if e_status != 0 {
+                    let _ = dispose_fn(queue, 1);
+                    let _ = Box::from_raw(ctx_ptr);
+                    return Err(AudioError::Device(
+                        format!(
+                        "AudioQueueEnqueueBuffer failed with OSStatus {}",
+                        e_status
+                    ),
+                    ));
+                }
+            }
+
+            let s_status = start_fn(queue, ptr::null());
+            if s_status != 0 {
+                let _ = dispose_fn(queue, 1);
+                let _ = Box::from_raw(ctx_ptr);
+                return Err(AudioError::Device(
+                    format!(
+                    "AudioQueueStart failed with OSStatus {}",
+                    s_status
+                ),
+                ));
+            }
+
+            Ok((
+                MacOsOutput {
+                    queue,
+                    ctx_ptr,
+                    stop_fn,
+                    dispose_fn,
+                },
+                AudioBackend::AudioQueue,
+            ))
+        }
+    }
+}
+
+impl Drop for MacOsOutput {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.ctx_ptr.is_null() {
+                (*self.ctx_ptr).stopping.store(true, Ordering::Release);
+            }
+            if !self.queue.is_null() {
+                let _ = (self.stop_fn)(self.queue, 1);
+                let _ = (self.dispose_fn)(self.queue, 1);
+                self.queue = ptr::null_mut();
+            }
+            if !self.ctx_ptr.is_null() {
+                let _ = Box::from_raw(self.ctx_ptr);
+                self.ctx_ptr = ptr::null_mut();
+            }
+        }
+    }
+}

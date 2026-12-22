@@ -1,0 +1,63 @@
+//! Cross-platform, pure-Fero real-time audio playback, multi-bus mixing, spatial sound,
+//! procedural synthesis, and audio codecs (WAV, QOA, FLAC) for games and apps.
+//!
+//! # Quick Start
+//! ```fero,no_run
+//! use audio::{AudioEngine, BusId, PlayOptions, SoundData, SoundStream};
+//!
+//! let engine = AudioEngine::new().unwrap();
+//! // Stream long BGM incrementally from disk (~a few KB of RAM)
+//! let bgm = SoundStream::from_file("assets/theme.flac").unwrap();
+//! // Keep short SFX decoded in memory for zero-latency polyphonic playback
+//! let jump = SoundData::from_file("assets/jump.wav").unwrap();
+//!
+//! let bgm_id =
+//!     engine.play_stream_with(bgm, PlayOptions::music().with_volume(0.6).with_fade_in(1.5));
+//!
+//! // Fire-and-forget game SFX with slight pitch and pan variation
+//! engine.play_with(
+//!     &jump,
+//!     PlayOptions::default().with_pitch(1.05).with_pan(-0.2),
+//! );
+//!
+//! // Independently adjust music vs. SFX volume in a game settings menu
+//! engine.set_bus_volume(BusId::Music, 0.4);
+//! engine.fade_out(bgm_id, 1.0);
+//! ```
+//!
+//! # Feature Flags
+//! - `wav` (default): RIFF/WAVE PCM (8/16/24/32-bit) and IEEE Float32 decoder & encoder.
+//! - `qoa` (default): Quite OK Audio (~5× compressed) decoder & encoder.
+//! - `flac` (default): Free Lossless Audio Codec (RFC 9639) decoder & encoder.
+//! - `synth` (default): Procedural waveform synthesizer and retro game SFX presets.
+//! - `playback` (default): Native real-time OS audio output (macOS AudioQueue, Windows `winmm`,
+//!   Linux PulseAudio/ALSA, Web Audio). Disable for pure offline mixing.
+
+#![deny(missing_docs)]
+
+mod engine;
+mod error;
+mod mixer;
+mod sound;
+mod stream;
+mod sys;
+
+pub mod codec;
+
+#[cfg(feature = "synth")]
+pub mod synth;
+
+pub use engine::{AudioBackend, AudioConfig, AudioEngine};
+pub use error::{AudioError, AudioResult};
+pub use mixer::{BusId, EmitterParams, Mixer, PlayOptions, PlaybackState, SoundId, SpatialParams};
+pub use sound::{ChannelLayout, SoundData};
+pub use stream::SoundStream;
+
+/// Curated imports for game and application audio playback.
+pub mod prelude {
+    pub use crate::{
+        AudioBackend, AudioConfig, AudioEngine, AudioError, AudioResult, BusId, ChannelLayout,
+        EmitterParams, Mixer, PlayOptions, PlaybackState, SoundData, SoundId, SoundStream,
+        SpatialParams,
+    };
+}

@@ -1,0 +1,800 @@
+//! Pure-Fero Free Lossless Audio Codec (FLAC, RFC 9639) decoder and encoder.
+//!
+//! Supports full lossless FLAC decoding across `CONSTANT`, `VERBATIM`, `FIXED` (orders 0..=4),
+//! and `LPC` (orders 1..=32) subframes, Rice & Rice2 entropy coding, and independent /
+//! left-side / right-side / mid-side stereo channel assignments.
+
+use crate::{
+    error::{AudioError, AudioResult},
+    sound::SoundData,
+};
+
+const BLOCK_SIZE_TABLE: [u32; 16] = [
+    0, 192, 576, 1152, 2304, 4608, 0, 0, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768,
+];
+
+const SAMPLE_RATE_TABLE: [u32; 16] = [
+    0, 88_200, 176_400, 192_000, 8_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 96_000, 0,
+    0, 0, 0,
+];
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    byte_pos: usize,
+    bit_buf: u64,
+    bits_left: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8], start: usize) -> BitReader<'a> {
+        BitReader {
+            data,
+            byte_pos: start,
+            bit_buf: 0,
+            bits_left: 0,
+        }
+    }
+
+    #[inline]
+    fn fill(&mut self, needed: u32) {
+        while self.bits_left < needed && self.byte_pos < self.data.len() {
+            self.bit_buf = (self.bit_buf << 8) | (self.data[self.byte_pos] as u64);
+            self.byte_pos += 1;
+            self.bits_left += 8;
+        }
+    }
+
+    #[inline]
+    fn is_eof(&self) -> bool {
+        self.bits_left == 0 && self.byte_pos >= self.data.len()
+    }
+
+    fn read_u32(&mut self, n: u32) -> AudioResult<u32> {
+        if n == 0 {
+            return Ok(0);
+        }
+        self.fill(n);
+        if self.bits_left < n {
+            return Err(AudioError::InvalidFormat(
+                "unexpected EOF inside FLAC bitstream".to_string(),
+            ));
+        }
+        self.bits_left -= n;
+        let mask = if n == 32 {
+            0xFFFF_FFFFu64
+        } else {
+            (1u64 << n) - 1
+        };
+        Ok(((self.bit_buf >> self.bits_left) & mask) as u32)
+    }
+
+    fn read_i32_signed(&mut self, n: u32) -> AudioResult<i32> {
+        if n == 0 {
+            return Ok(0);
+        }
+        let raw = self.read_u32(n)?;
+        if n >= 32 {
+            Ok(raw as i32)
+        } else {
+            let shift = 32 - n;
+            Ok(((raw << shift) as i32) >> shift)
+        }
+    }
+
+    fn read_unary(&mut self) -> AudioResult<u32> {
+        let mut count = 0u32;
+        loop {
+            if self.bits_left == 0 {
+                self.fill(8);
+                if self.bits_left == 0 {
+                    return Err(AudioError::InvalidFormat(
+                        "unexpected EOF in FLAC unary code".to_string(),
+                    ));
+                }
+            }
+            self.bits_left -= 1;
+            let bit = (self.bit_buf >> self.bits_left) & 1;
+            if bit == 1 {
+                return Ok(count);
+            }
+            count += 1;
+            if count > 1_000_000 {
+                return Err(AudioError::InvalidFormat(
+                    "corrupted FLAC unary residual".to_string(),
+                ));
+            }
+        }
+    }
+
+    fn align_byte(&mut self) {
+        let rem = self.bits_left & 7;
+        self.bits_left -= rem;
+    }
+
+    #[inline]
+    fn bytes_consumed(&self) -> usize {
+        self.byte_pos - ((self.bits_left / 8) as usize)
+    }
+
+    fn read_utf8_u64(&mut self) -> AudioResult<u64> {
+        let b0 = self.read_u32(8)? as u64;
+        if (b0 & 0x80) == 0 {
+            return Ok(b0);
+        }
+        let (extra, mask) = if (b0 & 0xE0) == 0xC0 {
+            (1usize, 0x1Fu64)
+        } else if (b0 & 0xF0) == 0xE0 {
+            (2, 0x0F)
+        } else if (b0 & 0xF8) == 0xF0 {
+            (3, 0x07)
+        } else if (b0 & 0xFC) == 0xF8 {
+            (4, 0x03)
+        } else if (b0 & 0xFE) == 0xFC {
+            (5, 0x01)
+        } else if b0 == 0xFE {
+            (6, 0x00)
+        } else {
+            return Err(AudioError::InvalidFormat(
+                "invalid UTF-8 coded integer in FLAC frame header".to_string(),
+            ));
+        };
+        let mut val = b0 & mask;
+        for _ in 0..extra {
+            let bx = self.read_u32(8)? as u64;
+            val = (val << 6) | (bx & 0x3F);
+        }
+        Ok(val)
+    }
+}
+
+/// Decodes a lossless FLAC byte stream into a [`SoundData`] clip.
+///
+/// # Example
+/// ```fero
+/// use audio::{
+///     SoundData,
+///     codec::flac::{decode_flac, encode_flac_pcm16},
+/// };
+///
+/// let src = SoundData::new(vec![0.0, 0.25, 0.5, -0.5, -0.25, 0.125], 44_100, 2).unwrap();
+/// let flac_bytes = encode_flac_pcm16(&src).unwrap();
+/// let dec = decode_flac(&flac_bytes).unwrap();
+/// assert_eq!(dec.sample_rate(), 44_100);
+/// assert_eq!(dec.channels(), 2);
+/// assert_eq!(dec.frame_count(), 3);
+/// ```
+pub fn decode_flac(bytes: &[u8]) -> AudioResult<SoundData> {
+    if bytes.len() < 42 || &bytes[0..4] != b"fLaC" {
+        return Err(AudioError::InvalidFormat(
+            "missing FLAC `fLaC` stream marker".to_string(),
+        ));
+    }
+
+    let mut pos = 4usize;
+    let mut stream_sr = 0u32;
+    let mut stream_ch = 0u16;
+    let mut stream_bps = 0u32;
+    let mut total_samples = 0u64;
+    let mut found_streaminfo = false;
+
+    loop {
+        if pos + 4 > bytes.len() {
+            return Err(AudioError::InvalidFormat(
+                "truncated FLAC metadata block header".to_string(),
+            ));
+        }
+        let hdr = bytes[pos];
+        let is_last = (hdr & 0x80) != 0;
+        let block_ty = hdr & 0x7F;
+        let block_len = ((bytes[pos + 1] as usize) << 16)
+            | ((bytes[pos + 2] as usize) << 8)
+            | (bytes[pos + 3] as usize);
+        pos += 4;
+        if pos + block_len > bytes.len() {
+            return Err(AudioError::InvalidFormat(
+                "truncated FLAC metadata block body".to_string(),
+            ));
+        }
+
+        if block_ty == 0 {
+            if block_len < 18 {
+                return Err(AudioError::InvalidFormat(
+                    "invalid FLAC STREAMINFO block length".to_string(),
+                ));
+            }
+            let b10 = bytes[pos + 10] as u32;
+            let b11 = bytes[pos + 11] as u32;
+            let b12 = bytes[pos + 12] as u32;
+            let b13 = bytes[pos + 13] as u32;
+            stream_sr = (b10 << 12) | (b11 << 4) | (b12 >> 4);
+            stream_ch = (((b12 >> 1) & 0x07) + 1) as u16;
+            stream_bps = (((b12 & 0x01) << 4) | (b13 >> 4)) + 1;
+            total_samples = (((bytes[pos + 13] as u64) & 0x0F) << 32)
+                | ((bytes[pos + 14] as u64) << 24)
+                | ((bytes[pos + 15] as u64) << 16)
+                | ((bytes[pos + 16] as u64) << 8)
+                | (bytes[pos + 17] as u64);
+            found_streaminfo = true;
+        }
+        pos += block_len;
+        if is_last {
+            break;
+        }
+    }
+
+    if !found_streaminfo || stream_sr == 0 || stream_ch == 0 {
+        return Err(AudioError::InvalidFormat(
+            "FLAC stream is missing valid STREAMINFO".to_string(),
+        ));
+    }
+
+    let mut frame_pos = pos;
+    let mut out_samples: Vec<f32> = Vec::new();
+    let mut ch_bufs: Vec<Vec<i32>> = vec![Vec::new(); stream_ch as usize];
+    let ch_usize = stream_ch as usize;
+
+    while frame_pos < bytes.len() {
+        if total_samples > 0 && ((out_samples.len() / ch_usize) as u64) >= total_samples {
+            break;
+        }
+        let consumed = decode_flac_frame(
+            &bytes[frame_pos..],
+            stream_sr,
+            stream_ch,
+            stream_bps,
+            &mut ch_bufs,
+            &mut out_samples,
+        )?;
+        if consumed == 0 {
+            break;
+        }
+        frame_pos += consumed;
+    }
+
+    if total_samples > 0 {
+        let max_samples = (total_samples as usize).saturating_mul(ch_usize);
+        if out_samples.len() > max_samples {
+            out_samples.truncate(max_samples);
+        }
+    }
+
+    SoundData::new(out_samples, stream_sr, stream_ch)
+}
+
+pub(crate) fn decode_flac_frame(
+    buf: &[u8],
+    stream_sr: u32,
+    stream_ch: u16,
+    stream_bps: u32,
+    ch_bufs: &mut Vec<Vec<i32>>,
+    out_samples: &mut Vec<f32>,
+) -> AudioResult<usize> {
+    let mut br = BitReader::new(buf, 0);
+    if br.is_eof() {
+        return Ok(0);
+    }
+
+    let sync = br.read_u32(14)?;
+    if sync != 0x3FFE {
+        return Err(AudioError::InvalidFormat(
+            format!(
+            "invalid FLAC frame sync code: 0x{:X}",
+            sync
+        ),
+        ));
+    }
+    let _reserved = br.read_u32(1)?;
+    let _blocking_strategy = br.read_u32(1)?;
+    let bs_code = br.read_u32(4)? as usize;
+    let sr_code = br.read_u32(4)? as usize;
+    let ch_assign = br.read_u32(4)?;
+    let bps_code = br.read_u32(3)?;
+    let _pad = br.read_u32(1)?;
+    let _frame_or_sample_num = br.read_utf8_u64()?;
+
+    let block_size = match bs_code {
+        6 => br.read_u32(8)? + 1,
+        7 => br.read_u32(16)? + 1,
+        c => BLOCK_SIZE_TABLE[c],
+    } as usize;
+    if block_size == 0 {
+        return Err(AudioError::InvalidFormat(
+            "FLAC frame has zero block size".to_string(),
+        ));
+    }
+
+    let _frame_sr = match sr_code {
+        0 => stream_sr,
+        12 => br.read_u32(8)? * 1000,
+        13 => br.read_u32(16)?,
+        14 => br.read_u32(16)? * 10,
+        c => SAMPLE_RATE_TABLE[c],
+    };
+
+    let frame_bps = match bps_code {
+        0 => stream_bps,
+        1 => 8,
+        2 => 12,
+        4 => 16,
+        5 => 20,
+        6 => 24,
+        7 => 32,
+        _ => {
+            return Err(AudioError::InvalidFormat(
+                "reserved FLAC sample size code".to_string(),
+            ));
+        }
+    };
+
+    let _header_crc8 = br.read_u32(8)?;
+
+    let frame_ch = if ch_assign <= 7 {
+        (ch_assign + 1) as usize
+    } else if ch_assign <= 10 {
+        2usize
+    } else {
+        return Err(AudioError::InvalidFormat(
+            "reserved FLAC channel assignment".to_string(),
+        ));
+    };
+    if frame_ch != (stream_ch as usize) {
+        return Err(AudioError::InvalidFormat(
+            "FLAC frame channel count disagrees with STREAMINFO".to_string(),
+        ));
+    }
+
+    for ch in 0..frame_ch {
+        let extra_bit = match (ch_assign, ch) {
+            (8, 1) | (9, 0) | (10, 1) => 1u32,
+            _ => 0u32,
+        };
+        ch_bufs[ch].clear();
+        ch_bufs[ch].resize(block_size, 0);
+        decode_subframe(&mut br, &mut ch_bufs[ch], frame_bps + extra_bit)?;
+    }
+
+    // Decorrelate stereo channels (left-side, right-side, mid-side)
+    if ch_assign == 8 {
+        for i in 0..block_size {
+            ch_bufs[1][i] = ch_bufs[0][i].wrapping_sub(ch_bufs[1][i]);
+        }
+    } else if ch_assign == 9 {
+        for i in 0..block_size {
+            ch_bufs[0][i] = ch_bufs[0][i].wrapping_add(ch_bufs[1][i]);
+        }
+    } else if ch_assign == 10 {
+        for i in 0..block_size {
+            let mid = ch_bufs[0][i] as i64;
+            let side = ch_bufs[1][i] as i64;
+            let m2 = (mid << 1) | (side & 1);
+            ch_bufs[0][i] = ((m2 + side) >> 1) as i32;
+            ch_bufs[1][i] = ((m2 - side) >> 1) as i32;
+        }
+    }
+
+    br.align_byte();
+    let _footer_crc16 = br.read_u32(16)?;
+
+    let denom = ((1u64 << (frame_bps - 1)) as f64) as f32;
+    out_samples.reserve(block_size * frame_ch);
+    for i in 0..block_size {
+        for ch in 0..frame_ch {
+            out_samples.push((ch_bufs[ch][i] as f32) / denom);
+        }
+    }
+
+    Ok(br.bytes_consumed())
+}
+
+fn decode_subframe(br: &mut BitReader<'_>, out: &mut [i32], bps: u32) -> AudioResult<()> {
+    let zero_pad = br.read_u32(1)?;
+    if zero_pad != 0 {
+        return Err(AudioError::InvalidFormat(
+            "invalid FLAC subframe leading pad bit".to_string(),
+        ));
+    }
+    let ty = br.read_u32(6)?;
+    let has_wasted = br.read_u32(1)?;
+    let wasted = if has_wasted == 1 {
+        br.read_unary()? + 1
+    } else {
+        0
+    };
+    let eff_bps = bps.saturating_sub(wasted);
+    let block_size = out.len();
+
+    if ty == 0 {
+        // CONSTANT
+        let val = br.read_i32_signed(eff_bps)?;
+        for s in out.iter_mut() {
+            *s = val;
+        }
+    } else if ty == 1 {
+        // VERBATIM
+        for s in out.iter_mut() {
+            *s = br.read_i32_signed(eff_bps)?;
+        }
+    } else if ty >= 8 && ty <= 12 {
+        // FIXED predictor (orders 0..=4)
+        let order = (ty - 8) as usize;
+        if order > block_size {
+            return Err(AudioError::InvalidFormat(
+                "FLAC fixed predictor order exceeds block size".to_string(),
+            ));
+        }
+        for i in 0..order {
+            out[i] = br.read_i32_signed(eff_bps)?;
+        }
+        decode_residual(br, out, order)?;
+        restore_fixed(out, order);
+    } else if ty >= 32 {
+        // LPC predictor (orders 1..=32)
+        let order = (ty - 31) as usize;
+        if order > block_size {
+            return Err(AudioError::InvalidFormat(
+                "FLAC LPC predictor order exceeds block size".to_string(),
+            ));
+        }
+        for i in 0..order {
+            out[i] = br.read_i32_signed(eff_bps)?;
+        }
+        let qlp_prec = br.read_u32(4)? + 1;
+        if qlp_prec >= 16 {
+            return Err(AudioError::InvalidFormat(
+                "invalid FLAC LPC precision".to_string(),
+            ));
+        }
+        let qlp_shift = br.read_i32_signed(5)?;
+        let mut coeffs = [0i64; 32];
+        for i in 0..order {
+            coeffs[i] = br.read_i32_signed(qlp_prec)? as i64;
+        }
+        decode_residual(br, out, order)?;
+        for i in order..block_size {
+            let mut acc = 0i64;
+            for j in 0..order {
+                acc += coeffs[j] * (out[i - j - 1] as i64);
+            }
+            let pred = if qlp_shift >= 0 {
+                acc >> qlp_shift
+            } else {
+                acc << (-qlp_shift)
+            };
+            out[i] = out[i].wrapping_add(pred as i32);
+        }
+    } else {
+        return Err(AudioError::InvalidFormat(
+            format!(
+            "reserved FLAC subframe type {}",
+            ty
+        ),
+        ));
+    }
+
+    if wasted > 0 {
+        for s in out.iter_mut() {
+            *s = s.wrapping_shl(wasted);
+        }
+    }
+    Ok(())
+}
+
+fn decode_residual(br: &mut BitReader<'_>, out: &mut [i32], pred_order: usize) -> AudioResult<()> {
+    let method = br.read_u32(2)?;
+    if method > 1 {
+        return Err(AudioError::InvalidFormat(
+            format!(
+            "unsupported FLAC residual coding method {}",
+            method
+        ),
+        ));
+    }
+    let param_bits = if method == 0 { 4u32 } else { 5u32 };
+    let escape_param = (1u32 << param_bits) - 1;
+    let part_order = br.read_u32(4)?;
+    let num_parts = 1usize << part_order;
+    let block_size = out.len();
+    if block_size % num_parts != 0 {
+        return Err(AudioError::InvalidFormat(
+            "FLAC block size not divisible by partition count".to_string(),
+        ));
+    }
+    let part_samples = block_size / num_parts;
+    let mut cursor = pred_order;
+
+    for p in 0..num_parts {
+        let count = if p == 0 {
+            part_samples.saturating_sub(pred_order)
+        } else {
+            part_samples
+        };
+        let rice_param = br.read_u32(param_bits)?;
+        if rice_param == escape_param {
+            let raw_bits = br.read_u32(5)?;
+            for _ in 0..count {
+                if cursor < block_size {
+                    out[cursor] = br.read_i32_signed(raw_bits)?;
+                    cursor += 1;
+                }
+            }
+        } else {
+            for _ in 0..count {
+                let q = br.read_unary()?;
+                let r = br.read_u32(rice_param)?;
+                let folded = (q << rice_param) | r;
+                let signed = if (folded & 1) == 0 {
+                    (folded >> 1) as i32
+                } else {
+                    -((folded >> 1) as i32) - 1
+                };
+                if cursor < block_size {
+                    out[cursor] = signed;
+                    cursor += 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn restore_fixed(out: &mut [i32], order: usize) {
+    let n = out.len();
+    match order {
+        0 => {}
+        1 => {
+            for i in 1..n {
+                out[i] = out[i].wrapping_add(out[i - 1]);
+            }
+        }
+        2 => {
+            for i in 2..n {
+                let p = 2i64 * (out[i - 1] as i64) - (out[i - 2] as i64);
+                out[i] = out[i].wrapping_add(p as i32);
+            }
+        }
+        3 => {
+            for i in 3..n {
+                let p =
+                    3i64 * (out[i - 1] as i64) - 3i64 * (out[i - 2] as i64) + (out[i - 3] as i64);
+                out[i] = out[i].wrapping_add(p as i32);
+            }
+        }
+        4 => {
+            for i in 4..n {
+                let p = 4i64 * (out[i - 1] as i64) - 6i64 * (out[i - 2] as i64)
+                    + 4i64 * (out[i - 3] as i64)
+                    - (out[i - 4] as i64);
+                out[i] = out[i].wrapping_add(p as i32);
+            }
+        }
+        _ => {}
+    }
+}
+
+struct BitWriter {
+    bytes: Vec<u8>,
+    bit_buf: u64,
+    bits_used: u32,
+}
+
+impl BitWriter {
+    fn new() -> BitWriter {
+        BitWriter {
+            bytes: Vec::new(),
+            bit_buf: 0,
+            bits_used: 0,
+        }
+    }
+
+    fn write_bits(&mut self, val: u64, n: u32) {
+        if n == 0 {
+            return;
+        }
+        let mask = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+        self.bit_buf = (self.bit_buf << n) | (val & mask);
+        self.bits_used += n;
+        while self.bits_used >= 8 {
+            self.bits_used -= 8;
+            self.bytes
+                .push(((self.bit_buf >> self.bits_used) & 0xFF) as u8);
+        }
+    }
+
+    fn write_unary(&mut self, count: u32) {
+        for _ in 0..count {
+            self.write_bits(0, 1);
+        }
+        self.write_bits(1, 1);
+    }
+
+    fn align_byte(&mut self) {
+        if self.bits_used > 0 {
+            let pad = 8 - self.bits_used;
+            self.write_bits(0, pad);
+        }
+    }
+}
+
+fn crc8_flac(data: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for &b in data.iter() {
+        crc ^= b;
+        for _ in 0..8 {
+            if (crc & 0x80) != 0 {
+                crc = (crc << 1) ^ 0x07;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+fn crc16_flac(data: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for &b in data.iter() {
+        crc ^= (b as u16) << 8;
+        for _ in 0..8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x8005;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Encodes `sound` as a lossless 16-bit FLAC stream using adaptive FIXED-1 Rice / VERBATIM frames.
+pub fn encode_flac_pcm16(sound: &SoundData) -> AudioResult<Vec<u8>> {
+    let channels = sound.channels() as usize;
+    if channels == 0 || channels > 8 {
+        return Err(AudioError::InvalidParameter(
+            format!(
+            "FLAC supports 1..=8 channels, got {}",
+            channels
+        ),
+        ));
+    }
+    let total_frames = sound.frame_count();
+    if total_frames == 0 {
+        return Err(AudioError::InvalidParameter(
+            "cannot encode empty SoundData as FLAC".to_string(),
+        ));
+    }
+    let sr = sound.sample_rate();
+    let block_size = 1024usize;
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"fLaC");
+
+    // Metadata block 0: STREAMINFO (is_last = 1, type = 0, len = 34)
+    out.push(0x80);
+    out.push(0);
+    out.push(0);
+    out.push(34);
+    let min_bs = (block_size.min(total_frames) as u16).max(16);
+    let max_bs = (block_size as u16).max(min_bs);
+    out.extend_from_slice(&min_bs.to_be_bytes());
+    out.extend_from_slice(&max_bs.to_be_bytes());
+    out.extend_from_slice(&[0u8; 6]); // min/max frame size unknown
+    let sr_ch_bps: u64 = ((sr as u64 & 0xF_FFFF) << 44)
+        | (((channels as u64 - 1) & 0x7) << 41)
+        | ((15u64 & 0x1F) << 36)
+        | ((total_frames as u64) & 0xF_FFFF_FFFF);
+    out.extend_from_slice(&sr_ch_bps.to_be_bytes());
+    out.extend_from_slice(&[0u8; 16]); // MD5 signature (0 = unset, valid per RFC 9639)
+
+    let samples = sound.samples();
+    let mut frame_idx = 0usize;
+    let mut frame_num = 0u64;
+
+    while frame_idx < total_frames {
+        let bs = (total_frames - frame_idx).min(block_size);
+        let mut bw = BitWriter::new();
+        let frame_start = out.len();
+
+        // Sync (14 bits = 0x3FFE), reserved (0), blocking strategy (0 = fixed)
+        bw.write_bits(0x3FFE, 14);
+        bw.write_bits(0, 1);
+        bw.write_bits(0, 1);
+
+        // Block size code (7 = 16-bit bs - 1 at end of header)
+        bw.write_bits(7, 4);
+        // Sample rate code (0 = from STREAMINFO)
+        bw.write_bits(0, 4);
+        // Independent channel assignment
+        bw.write_bits((channels - 1) as u64, 4);
+        // Sample size code (4 = 16 bits)
+        bw.write_bits(4, 3);
+        bw.write_bits(0, 1);
+
+        // UTF-8 coded frame number
+        if frame_num < 0x80 {
+            bw.write_bits(frame_num, 8);
+        } else if frame_num < 0x800 {
+            bw.write_bits(0xC0 | (frame_num >> 6), 8);
+            bw.write_bits(0x80 | (frame_num & 0x3F), 8);
+        } else {
+            bw.write_bits(0xE0 | (frame_num >> 12), 8);
+            bw.write_bits(0x80 | ((frame_num >> 6) & 0x3F), 8);
+            bw.write_bits(0x80 | (frame_num & 0x3F), 8);
+        }
+
+        // Explicit 16-bit block size - 1
+        bw.write_bits((bs - 1) as u64, 16);
+        bw.align_byte();
+        let hdr_crc = crc8_flac(&bw.bytes);
+        bw.write_bits(hdr_crc as u64, 8);
+
+        // Encode each channel subframe with FIXED-1 Rice if compact, else VERBATIM
+        for ch in 0..channels {
+            let mut ch_pcm = Vec::with_capacity(bs);
+            let mut max_abs_diff = 0u32;
+            let mut prev = 0i32;
+            for i in 0..bs {
+                let s = samples[(frame_idx + i) * channels + ch].clamp(-1.0, 1.0);
+                let q = (s * 32767.0).round() as i32;
+                if i > 0 {
+                    let d = (q - prev).unsigned_abs();
+                    if d > max_abs_diff {
+                        max_abs_diff = d;
+                    }
+                }
+                prev = q;
+                ch_pcm.push(q);
+            }
+
+            if bs >= 2 && max_abs_diff < 12000 {
+                // FIXED order 1 (type = 9 = 0b001001) with single Rice partition
+                bw.write_bits(0, 1);
+                bw.write_bits(9, 6);
+                bw.write_bits(0, 1); // no wasted bits
+                bw.write_bits((ch_pcm[0] as i16 as u16) as u64, 16);
+
+                // Pick Rice parameter k from average residual magnitude
+                let mut sum_res = 0u64;
+                for i in 1..bs {
+                    sum_res += (ch_pcm[i] - ch_pcm[i - 1]).unsigned_abs() as u64;
+                }
+                let mean = sum_res / ((bs - 1) as u64);
+                let mut k = 0u32;
+                while k < 14 && (1u64 << k) < mean {
+                    k += 1;
+                }
+
+                bw.write_bits(0, 2); // Rice method 0 (4-bit param)
+                bw.write_bits(0, 4); // partition order 0 (1 partition)
+                bw.write_bits(k as u64, 4);
+                for i in 1..bs {
+                    let res = ch_pcm[i] - ch_pcm[i - 1];
+                    let folded = if res >= 0 {
+                        (res as u32) << 1
+                    } else {
+                        (((-res - 1) as u32) << 1) | 1
+                    };
+                    bw.write_unary(folded >> k);
+                    bw.write_bits((folded & ((1u32 << k) - 1)) as u64, k);
+                }
+            } else {
+                // VERBATIM (type = 1)
+                bw.write_bits(0, 1);
+                bw.write_bits(1, 6);
+                bw.write_bits(0, 1);
+                for &q in ch_pcm.iter() {
+                    bw.write_bits((q as i16 as u16) as u64, 16);
+                }
+            }
+        }
+
+        bw.align_byte();
+        out.extend_from_slice(&bw.bytes);
+        let f_crc = crc16_flac(&out[frame_start..]);
+        out.extend_from_slice(&f_crc.to_be_bytes());
+
+        frame_idx += bs;
+        frame_num += 1;
+    }
+
+    Ok(out)
+}
