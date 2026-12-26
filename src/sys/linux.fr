@@ -27,6 +27,7 @@ const SND_PCM_ACCESS_RW_INTERLEAVED: i32 = 3;
 extern "C" {
     fn dlopen(path: *const u8, mode: i32) -> *mut u8;
     fn dlsym(handle: *mut u8, symbol: *const u8) -> *mut u8;
+    fn dlclose(handle: *mut u8) -> i32;
 }
 
 #[repr(C)]
@@ -93,6 +94,7 @@ fn try_open_pulse(
         let p_write = dlsym(lib, b"pa_simple_write\0".as_ptr());
         let p_free = dlsym(lib, b"pa_simple_free\0".as_ptr());
         if p_new.is_null() || p_write.is_null() || p_free.is_null() {
+            let _ = dlclose(lib);
             return Err(AudioError::Device("missing pa_simple symbols".to_string()));
         }
 
@@ -138,6 +140,7 @@ fn try_open_pulse(
             &mut err,
         );
         if stream.is_null() {
+            let _ = dlclose(lib);
             return Err(AudioError::Device(
                 format!(
                 "pa_simple_new failed (code {})",
@@ -198,6 +201,7 @@ fn try_open_alsa(
             || p_recover.is_null()
             || p_close.is_null()
         {
+            let _ = dlclose(lib);
             return Err(AudioError::Device("missing ALSA symbols".to_string()));
         }
 
@@ -211,6 +215,7 @@ fn try_open_alsa(
         let mut pcm: *mut u8 = ptr::null_mut();
         let rc = open_fn(&mut pcm, b"default\0".as_ptr(), SND_PCM_STREAM_PLAYBACK, 0);
         if rc < 0 || pcm.is_null() {
+            let _ = dlclose(lib);
             return Err(AudioError::Device(format!("snd_pcm_open failed ({})", rc)));
         }
 
@@ -228,6 +233,7 @@ fn try_open_alsa(
         );
         if prc < 0 {
             let _ = close_fn(pcm);
+            let _ = dlclose(lib);
             return Err(AudioError::Device(
                 format!(
                 "snd_pcm_set_params failed ({})",

@@ -35,14 +35,14 @@ unsafe fn load_winmm() -> *mut u8 {
     if cached != 0 {
         return cached as *mut u8;
     }
-    let lib = LoadLibraryA(b"winmm.dll\0".as_ptr());
+    let lib = unsafe { LoadLibraryA(b"winmm.dll\0".as_ptr()) };
     if lib.is_null() {
         return ptr::null_mut();
     }
     match WINMM_HANDLE.compare_exchange(0, lib as usize, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => lib,
         Err(existing) => {
-            let _ = FreeLibrary(lib);
+            let _ = unsafe { FreeLibrary(lib) };
             existing as *mut u8
         }
     }
