@@ -1,12 +1,15 @@
 [package]
 name = "audio"
-version = "0.1.2"
+version = "0.1.3"
 description = "Cross-platform real-time audio playback, multi-bus mixing, spatial sound, synth, and pure-Fero codecs (WAV, QOA, FLAC) for games and apps"
 license = "MIT"
 repository = "https://github.com/fero-crates/audio"
 authors = ["Fero Contributors"]
 categories = ["game-development", "encoding"]
 keywords = ["audio", "sound", "mixer", "game", "wav"]
+
+[dependencies]
+errors = "0.1"
 
 [features]
 default = ["wav", "qoa", "flac", "synth", "playback"]
