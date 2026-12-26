@@ -37,29 +37,30 @@ jobs:
         if: runner.os != 'Windows'
         run: fero fmt --check
 
-      - name: Run tests
-        run: fero test --check -D warnings
+      - name: Check all targets
+        run: fero check --all-targets --all-features -D warnings
 
-      - name: Check examples
-        run: fero check --examples -D warnings
+      - name: Run tests
+        run: |
+          fero test --all-features --check -D warnings
+          fero test --no-default-features --check -D warnings
+          fero test --no-default-features -F wav --check -D warnings
+          fero test --no-default-features -F qoa --check -D warnings
+          fero test --no-default-features -F flac --check -D warnings
+          fero test --no-default-features -F synth --check -D warnings
 
       - name: Check benchmarks
         run: fero bench --no-run --check -D warnings
 
-      - name: Check doc coverage
-        run: fero doc --show-coverage --show-missing
+      - name: Check docs
+        run: fero doc --no-deps --all-features -D warnings
 
-      - name: Check cross-platform targets and feature combinations
+      - name: Check cross-platform targets and playback feature
         if: runner.os == 'Linux'
         run: |
           fero check -D warnings --target linux-x64
           fero check -D warnings --target windows-x64
           fero check -D warnings --target js-wasm32
-          fero check -D warnings --no-default-features
-          fero check -D warnings --no-default-features -F wav
-          fero check -D warnings --no-default-features -F qoa
-          fero check -D warnings --no-default-features -F flac
-          fero check -D warnings --no-default-features -F synth
           fero check -D warnings --no-default-features -F playback --target linux-x64
           fero check -D warnings --no-default-features -F playback --target windows-x64
           fero check -D warnings --no-default-features -F playback --target js-wasm32

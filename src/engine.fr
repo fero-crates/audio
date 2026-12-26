@@ -1,6 +1,6 @@
 //! High-level real-time audio engine connecting [`Mixer`] to native OS audio output.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::{
     error::{AudioError, AudioResult},
@@ -116,6 +116,18 @@ impl AudioEngine {
     /// Creates a headless [`AudioEngine`] without opening an OS audio device.
     ///
     /// Samples can be pulled deterministically via [`AudioEngine::render_offline`].
+    ///
+    /// # Example
+    /// ```fero
+    /// use audio::{AudioEngine, PlayOptions, SoundData};
+    ///
+    /// let engine = AudioEngine::new_headless(48_000);
+    /// let clip = SoundData::new(vec![0.5; 256], 48_000, 1).unwrap();
+    /// engine.play_with(&clip, PlayOptions::sfx().with_volume(0.8));
+    /// let mut out = vec![0.0f32; 128];
+    /// engine.render_offline(&mut out);
+    /// assert!(out[0] > 0.0);
+    /// ```
     pub fn new_headless(sample_rate: u32) -> AudioEngine {
         let sr = sample_rate.clamp(8_000, 192_000);
         AudioEngine {
@@ -124,6 +136,11 @@ impl AudioEngine {
             backend: AudioBackend::Headless,
             sample_rate: sr,
         }
+    }
+
+    #[inline]
+    fn lock_mixer(&self) -> MutexGuard<'_, Mixer> {
+        self.mixer.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Returns the active [`AudioBackend`] driving this engine.
@@ -140,12 +157,12 @@ impl AudioEngine {
 
     /// Plays `sound` immediately on [`BusId::Sfx`] with default options.
     pub fn play(&self, sound: &SoundData) -> SoundId {
-        self.mixer.lock().unwrap().play(sound)
+        self.lock_mixer().play(sound)
     }
 
     /// Plays `sound` with explicit [`PlayOptions`] (volume, looping, pitch, pan, fade, bus).
     pub fn play_with(&self, sound: &SoundData, opts: PlayOptions) -> SoundId {
-        self.mixer.lock().unwrap().play_with(sound, opts)
+        self.lock_mixer().play_with(sound, opts)
     }
 
     /// Streams `stream` incrementally on [`BusId::Music`] (ideal for long BGM tracks).
@@ -159,164 +176,158 @@ impl AudioEngine {
     /// audio playback never stalls while opening a new stream.
     pub fn play_stream_with(&self, stream: SoundStream, opts: PlayOptions) -> SoundId {
         let cursor = StreamCursor::new(stream, &opts);
-        self.mixer
-            .lock()
-            .unwrap()
-            .insert_stream_cursor(cursor, &opts)
+        self.lock_mixer().insert_stream_cursor(cursor, &opts)
     }
 
     /// Updates the global 2D listener position (`z = 0`, facing `+y`, right `+x`)
     /// and refreshes every active emitter voice.
     pub fn set_listener_2d(&self, position: [f32; 2]) {
-        self.mixer.lock().unwrap().set_listener_2d(position);
+        self.lock_mixer().set_listener_2d(position);
     }
 
     /// Updates the global 3D listener position and right-axis vector, refreshing every
     /// active voice bound with [`crate::EmitterParams`].
     pub fn set_listener_3d(&self, position: [f32; 3], right: [f32; 3]) {
-        self.mixer.lock().unwrap().set_listener_3d(position, right);
+        self.lock_mixer().set_listener_3d(position, right);
     }
 
     /// Returns the current global listener position `(x, y, z)`.
     pub fn listener_position(&self) -> [f32; 3] {
-        self.mixer.lock().unwrap().listener_position()
+        self.lock_mixer().listener_position()
     }
 
     /// Updates the 3D world position of an emitter voice relative to the global listener.
     pub fn set_emitter_pos(&self, id: SoundId, position: [f32; 3]) {
-        self.mixer.lock().unwrap().set_emitter_pos(id, position);
+        self.lock_mixer().set_emitter_pos(id, position);
     }
 
     /// Updates the 2D world position of an emitter voice relative to the global listener.
     pub fn set_emitter_pos_2d(&self, id: SoundId, position: [f32; 2]) {
-        self.mixer.lock().unwrap().set_emitter_pos_2d(id, position);
+        self.lock_mixer().set_emitter_pos_2d(id, position);
     }
 
     /// Sets the maximum simultaneous voice cap (default `128`, with oldest-SFX voice stealing).
     pub fn set_max_voices(&self, max_voices: usize) {
-        self.mixer.lock().unwrap().set_max_voices(max_voices);
+        self.lock_mixer().set_max_voices(max_voices);
     }
 
     /// Returns the maximum simultaneous voice cap.
     pub fn max_voices(&self) -> usize {
-        self.mixer.lock().unwrap().max_voices()
+        self.lock_mixer().max_voices()
     }
 
     /// Returns the current [`PlaybackState`] of `id`.
     pub fn state(&self, id: SoundId) -> PlaybackState {
-        self.mixer.lock().unwrap().state(id)
+        self.lock_mixer().state(id)
     }
 
     /// Returns the number of currently active voices.
     pub fn active_voice_count(&self) -> usize {
-        self.mixer.lock().unwrap().active_voice_count()
+        self.lock_mixer().active_voice_count()
     }
 
     /// Pauses voice `id`.
     pub fn pause(&self, id: SoundId) {
-        self.mixer.lock().unwrap().pause(id);
+        self.lock_mixer().pause(id);
     }
 
     /// Resumes a paused voice `id`.
     pub fn resume(&self, id: SoundId) {
-        self.mixer.lock().unwrap().resume(id);
+        self.lock_mixer().resume(id);
     }
 
     /// Immediately stops voice `id`.
     pub fn stop(&self, id: SoundId) {
-        self.mixer.lock().unwrap().stop(id);
+        self.lock_mixer().stop(id);
     }
 
     /// Smoothly fades voice `id` to silence over `duration_secs` and stops it.
     pub fn fade_out(&self, id: SoundId, duration_secs: f32) {
-        self.mixer.lock().unwrap().fade_out(id, duration_secs);
+        self.lock_mixer().fade_out(id, duration_secs);
     }
 
     /// Smoothly updates the linear volume of voice `id`.
     pub fn set_volume(&self, id: SoundId, volume: f32) {
-        self.mixer.lock().unwrap().set_volume(id, volume);
+        self.lock_mixer().set_volume(id, volume);
     }
 
     /// Smoothly ramps voice `id`'s volume to `volume` over `duration_secs`.
     pub fn fade_volume(&self, id: SoundId, volume: f32, duration_secs: f32) {
-        self.mixer
-            .lock()
-            .unwrap()
-            .fade_volume(id, volume, duration_secs);
+        self.lock_mixer().fade_volume(id, volume, duration_secs);
     }
 
     /// Updates the pitch / playback speed multiplier of voice `id`.
     pub fn set_pitch(&self, id: SoundId, pitch: f32) {
-        self.mixer.lock().unwrap().set_pitch(id, pitch);
+        self.lock_mixer().set_pitch(id, pitch);
     }
 
     /// Updates the stereo pan (`-1.0..=1.0`) of voice `id`.
     pub fn set_pan(&self, id: SoundId, pan: f32) {
-        self.mixer.lock().unwrap().set_pan(id, pan);
+        self.lock_mixer().set_pan(id, pan);
     }
 
     /// Updates 2D/3D spatial positioning for an active voice `id`.
     pub fn set_spatial(&self, id: SoundId, spatial: SpatialParams) {
-        self.mixer.lock().unwrap().set_spatial(id, spatial);
+        self.lock_mixer().set_spatial(id, spatial);
     }
 
     /// Sets the global master output volume (`BusId::Master`).
     pub fn set_master_volume(&self, volume: f32) {
-        self.mixer.lock().unwrap().set_master_volume(volume);
+        self.lock_mixer().set_master_volume(volume);
     }
 
     /// Returns the current master output volume.
     pub fn master_volume(&self) -> f32 {
-        self.mixer.lock().unwrap().master_volume()
+        self.lock_mixer().master_volume()
     }
 
     /// Sets the linear volume multiplier for `bus`.
     pub fn set_bus_volume(&self, bus: BusId, volume: f32) {
-        self.mixer.lock().unwrap().set_bus_volume(bus, volume);
+        self.lock_mixer().set_bus_volume(bus, volume);
     }
 
     /// Returns the linear volume multiplier for `bus`.
     pub fn bus_volume(&self, bus: BusId) -> f32 {
-        self.mixer.lock().unwrap().bus_volume(bus)
+        self.lock_mixer().bus_volume(bus)
     }
 
     /// Mutes or unmutes `bus`.
     pub fn set_bus_muted(&self, bus: BusId, muted: bool) {
-        self.mixer.lock().unwrap().set_bus_muted(bus, muted);
+        self.lock_mixer().set_bus_muted(bus, muted);
     }
 
     /// Returns `true` if `bus` is currently muted.
     pub fn is_bus_muted(&self, bus: BusId) -> bool {
-        self.mixer.lock().unwrap().is_bus_muted(bus)
+        self.lock_mixer().is_bus_muted(bus)
     }
 
     /// Pauses all voices routed to `bus`.
     pub fn pause_bus(&self, bus: BusId) {
-        self.mixer.lock().unwrap().pause_bus(bus);
+        self.lock_mixer().pause_bus(bus);
     }
 
     /// Resumes all paused voices routed to `bus`.
     pub fn resume_bus(&self, bus: BusId) {
-        self.mixer.lock().unwrap().resume_bus(bus);
+        self.lock_mixer().resume_bus(bus);
     }
 
     /// Stops all voices routed to `bus`.
     pub fn stop_bus(&self, bus: BusId) {
-        self.mixer.lock().unwrap().stop_bus(bus);
+        self.lock_mixer().stop_bus(bus);
     }
 
     /// Stops every active voice across all buses.
     pub fn stop_all(&self) {
-        self.mixer.lock().unwrap().stop_all();
+        self.lock_mixer().stop_all();
     }
 
     /// Enables or disables the master soft-clipping limiter.
     pub fn set_soft_limiter(&self, enabled: bool) {
-        self.mixer.lock().unwrap().set_soft_limiter(enabled);
+        self.lock_mixer().set_soft_limiter(enabled);
     }
 
     /// Renders stereo interleaved `f32` samples offline (useful for headless engines and tests).
     pub fn render_offline(&self, out: &mut [f32]) {
-        self.mixer.lock().unwrap().render(out);
+        self.lock_mixer().render(out);
     }
 }

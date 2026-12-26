@@ -1,6 +1,13 @@
 //! Browser Web Audio API backend for `js-wasm32`.
+//!
+//! Creates a browser `AudioContext` and attaches a stereo `ScriptProcessorNode`
+//! whose `onaudioprocess` callback renders directly from [`Mixer`] into the
+//! Web Audio output channels.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    js::{self, Func, Value},
+    sync::{Arc, Mutex},
+};
 
 use crate::{
     engine::AudioBackend,
@@ -8,14 +15,10 @@ use crate::{
     mixer::Mixer,
 };
 
-extern "C" {
-    fn fero_web_audio_open(sample_rate: u32, buffer_frames: u32) -> i32;
-    fn fero_web_audio_close(handle: i32);
-}
-
 pub(crate) struct WebOutput {
-    handle: i32,
-    _mixer: Arc<Mutex<Mixer>>,
+    ctx: Value,
+    node: Value,
+    callback: Func,
 }
 
 impl WebOutput {
@@ -24,16 +27,96 @@ impl WebOutput {
         sample_rate: u32,
         buffer_frames: u32,
     ) -> AudioResult<(WebOutput, AudioBackend)> {
-        let handle = unsafe { fero_web_audio_open(sample_rate, buffer_frames) };
-        if handle < 0 {
+        let global = js::global();
+        let ctor = global.get("AudioContext");
+        let ctor = if ctor.is_undefined() || ctor.is_null() {
+            global.get("webkitAudioContext")
+        } else {
+            ctor
+        };
+        if ctor.is_undefined() || ctor.is_null() {
             return Err(AudioError::Device(
-                "browser AudioContext initialization failed".to_string(),
+                "browser Web Audio API AudioContext is unavailable".to_string(),
             ));
         }
+
+        let opts = global.get("Object").new(&[]);
+        opts.set("sampleRate", sample_rate);
+        let ctx = ctor.new(&[opts]);
+
+        // ScriptProcessorNode requires a power-of-two buffer size in [256, 16384].
+        let mut proc_frames = 256u32;
+        while proc_frames < buffer_frames && proc_frames < 16_384 {
+            proc_frames *= 2;
+        }
+        let node = ctx.call(
+            "createScriptProcessor",
+            &[
+                Value::from(proc_frames),
+                Value::from(0u32),
+                Value::from(2u32),
+            ],
+        );
+
+        let u8_ctor = global.get("Uint8Array");
+        let mut scratch = vec![0.0f32; (proc_frames as usize) * 2];
+        let mut left = vec![0.0f32; proc_frames as usize];
+        let mut right = vec![0.0f32; proc_frames as usize];
+
+        let callback = Func::new(move |_this: Value, args: Vec<Value>| -> Value {
+            if args.is_empty() {
+                return Value::undefined();
+            }
+            let out_buf = args[0].get("outputBuffer");
+            let left_ch = out_buf.call("getChannelData", &[Value::from(0u32)]);
+            let right_ch = out_buf.call("getChannelData", &[Value::from(1u32)]);
+            let frames = left_ch.length();
+            if frames == 0 {
+                return Value::undefined();
+            }
+            if scratch.len() != frames * 2 {
+                scratch.resize(frames * 2, 0.0);
+            }
+            if left.len() != frames {
+                left.resize(frames, 0.0);
+                right.resize(frames, 0.0);
+            }
+            {
+                let mut guard = mixer.lock().unwrap_or_else(|e| e.into_inner());
+                guard.render(&mut scratch);
+            }
+            for i in 0..frames {
+                left[i] = scratch[i * 2];
+                right[i] = scratch[i * 2 + 1];
+            }
+            let left_u8 = u8_ctor.new(&[
+                left_ch.get("buffer"),
+                left_ch.get("byteOffset"),
+                left_ch.get("byteLength"),
+            ]);
+            let right_u8 = u8_ctor.new(&[
+                right_ch.get("buffer"),
+                right_ch.get("byteOffset"),
+                right_ch.get("byteLength"),
+            ]);
+            let left_bytes =
+                unsafe { std::slice::from_raw_parts(left.as_ptr() as *const u8, frames * 4) };
+            let right_bytes =
+                unsafe { std::slice::from_raw_parts(right.as_ptr() as *const u8, frames * 4) };
+            js::copy_bytes_to_js(&left_u8, left_bytes);
+            js::copy_bytes_to_js(&right_u8, right_bytes);
+            Value::undefined()
+        });
+
+        node.set("onaudioprocess", &callback);
+        let _ = node.call("connect", &[ctx.get("destination")]);
+        let _ = ctx.call("resume", &[]);
+
         Ok((
             WebOutput {
-                handle,
-                _mixer: mixer,
+                ctx,
+                node,
+                callback,
             },
             AudioBackend::WebAudio,
         ))
@@ -42,11 +125,9 @@ impl WebOutput {
 
 impl Drop for WebOutput {
     fn drop(&mut self) {
-        if self.handle >= 0 {
-            unsafe {
-                fero_web_audio_close(self.handle);
-            }
-            self.handle = -1;
-        }
+        self.node.set("onaudioprocess", Value::null());
+        let _ = self.node.call("disconnect", &[]);
+        self.callback.release();
+        let _ = self.ctx.call("close", &[]);
     }
 }

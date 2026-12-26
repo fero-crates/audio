@@ -1,0 +1,77 @@
+//! Streaming BGM & Codec Round-Trip Example.
+//!
+//! Demonstrates encoding procedural audio into WAV, QOA, and FLAC byte streams,
+//! opening incremental [`SoundStream`] decoders, configuring a seamless BGM
+//! `loop_region`, and rendering offline through a headless [`AudioEngine`].
+//!
+//! Run:
+//! ```sh
+//! fero run --example stream_bgm
+//! ```
+
+#[cfg(all(feature = "synth", feature = "wav", feature = "qoa", feature = "flac"))]
+fn main() {
+    use audio::{
+        prelude::*,
+        synth::{Envelope, Waveform, chord},
+    };
+
+    let sample_rate = 44_100u32;
+    let music = chord(
+        Waveform::Triangle,
+        &[220.0, 261.63, 329.63, 392.0],
+        0.5,
+        sample_rate,
+        Envelope {
+            attack: 0.05,
+            decay: 0.1,
+            sustain: 0.7,
+            release: 0.1,
+        },
+    );
+
+    let wav_bytes = music.to_wav_bytes();
+    let qoa_bytes = music.to_qoa_bytes().expect("QOA encode failed");
+    let flac_bytes = music.to_flac_bytes().expect("FLAC encode failed");
+
+    println!(
+        "Encoded {:.2}s stereo clip ({} frames @ {} Hz):",
+        music.duration_secs(),
+        music.frame_count(),
+        sample_rate
+    );
+    println!("  WAV  (PCM16): {} bytes", wav_bytes.len());
+    println!("  FLAC (lossless): {} bytes", flac_bytes.len());
+    println!("  QOA  (~5x): {} bytes", qoa_bytes.len());
+
+    // Stream FLAC incrementally into a 48 kHz headless engine with an intro + loop region
+    let stream = SoundStream::from_bytes(flac_bytes).expect("FLAC stream open failed");
+    let engine = AudioEngine::new_headless(48_000);
+    let bgm_id = engine.play_stream_with(
+        stream,
+        PlayOptions::music()
+            .with_volume(0.8)
+            .with_loop_region(0.1, 0.4),
+    );
+
+    // Render 0.75s offline (past the 0.5s clip length, exercising seamless looping)
+    let mut out = vec![0.0f32; 36_000 * 2];
+    engine.render_offline(&mut out);
+    let peak = out.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+    println!(
+        "Rendered 0.75s looped FLAC stream | state={:?} | peak={:.3}",
+        engine.state(bgm_id),
+        peak
+    );
+
+    // Fade out cleanly
+    engine.fade_out(bgm_id, 0.05);
+    let mut fade = vec![0.0f32; 4_800 * 2];
+    engine.render_offline(&mut fade);
+    println!("After 50ms fade-out | state={:?}", engine.state(bgm_id));
+}
+
+#[cfg(not(all(feature = "synth", feature = "wav", feature = "qoa", feature = "flac")))]
+fn main() {
+    println!("Enable features `synth`, `wav`, `qoa`, and `flac` to run this example.");
+}

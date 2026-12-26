@@ -5,7 +5,7 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
     time::Duration,
@@ -22,9 +22,30 @@ const WAVE_FORMAT_PCM: u16 = 1;
 const WHDR_DONE: u32 = 0x0000_0001;
 const BUFFER_COUNT: usize = 3;
 
+static WINMM_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
 extern "C" {
     fn LoadLibraryA(name: *const u8) -> *mut u8;
+    fn FreeLibrary(module: *mut u8) -> i32;
     fn GetProcAddress(module: *mut u8, name: *const u8) -> *mut u8;
+}
+
+unsafe fn load_winmm() -> *mut u8 {
+    let cached = WINMM_HANDLE.load(Ordering::Acquire);
+    if cached != 0 {
+        return cached as *mut u8;
+    }
+    let lib = LoadLibraryA(b"winmm.dll\0".as_ptr());
+    if lib.is_null() {
+        return ptr::null_mut();
+    }
+    match WINMM_HANDLE.compare_exchange(0, lib as usize, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => lib,
+        Err(existing) => {
+            let _ = FreeLibrary(lib);
+            existing as *mut u8
+        }
+    }
 }
 
 #[repr(C)]
@@ -61,8 +82,8 @@ impl WindowsOutput {
         sample_rate: u32,
         buffer_frames: u32,
     ) -> AudioResult<(WindowsOutput, AudioBackend)> {
-        unsafe {
-            let lib = LoadLibraryA(b"winmm.dll\0".as_ptr());
+        let (prep_fn, unprep_fn, write_fn, reset_fn, close_fn, h_addr) = unsafe {
+            let lib = load_winmm();
             if lib.is_null() {
                 return Err(AudioError::Device("failed to load winmm.dll".to_string()));
             }
@@ -119,80 +140,97 @@ impl WindowsOutput {
                 ));
             }
 
-            let h_addr = h_out as usize;
-            let frames = (buffer_frames as usize).clamp(128, 4096);
-            let stopping = Arc::new(AtomicBool::new(false));
-            let stop_flag = stopping.clone();
+            (
+                prep_fn,
+                unprep_fn,
+                write_fn,
+                reset_fn,
+                close_fn,
+                h_out as usize,
+            )
+        };
 
-            let worker = std::thread::spawn(move || {
-                let handle = h_addr as *mut u8;
-                let samples_per_buf = frames * 2;
-                let bytes_per_buf = (samples_per_buf * 2) as u32;
-                let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
+        let frames = (buffer_frames as usize).clamp(128, 4096);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop_flag = stopping.clone();
 
-                let mut float_scratch = vec![0.0f32; samples_per_buf];
-                let mut pcm_bufs: Vec<Vec<i16>> = Vec::with_capacity(BUFFER_COUNT);
-                let mut hdrs: Vec<WaveHdr> = Vec::with_capacity(BUFFER_COUNT);
+        let worker = std::thread::spawn(move || {
+            let handle = h_addr as *mut u8;
+            let samples_per_buf = frames * 2;
+            let bytes_per_buf = (samples_per_buf * 2) as u32;
+            let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
 
-                for _ in 0..BUFFER_COUNT {
-                    let mut buf = vec![0i16; samples_per_buf];
-                    let hdr = WaveHdr {
-                        lp_data: buf.as_mut_ptr() as *mut u8,
-                        dw_buffer_length: bytes_per_buf,
-                        dw_bytes_recorded: 0,
-                        dw_user: 0,
-                        dw_flags: 0,
-                        dw_loops: 0,
-                        lp_next: ptr::null_mut(),
-                        reserved: 0,
-                    };
-                    pcm_bufs.push(buf);
-                    hdrs.push(hdr);
+            let mut float_scratch = vec![0.0f32; samples_per_buf];
+            let mut pcm_bufs: Vec<Vec<i16>> = Vec::with_capacity(BUFFER_COUNT);
+            let mut hdrs: Vec<WaveHdr> = Vec::with_capacity(BUFFER_COUNT);
+
+            for _ in 0..BUFFER_COUNT {
+                let mut buf = vec![0i16; samples_per_buf];
+                let hdr = WaveHdr {
+                    lp_data: buf.as_mut_ptr() as *mut u8,
+                    dw_buffer_length: bytes_per_buf,
+                    dw_bytes_recorded: 0,
+                    dw_user: 0,
+                    dw_flags: 0,
+                    dw_loops: 0,
+                    lp_next: ptr::null_mut(),
+                    reserved: 0,
+                };
+                pcm_bufs.push(buf);
+                hdrs.push(hdr);
+            }
+
+            let mut prepared = [false; BUFFER_COUNT];
+            let mut active_bufs = 0usize;
+            for i in 0..BUFFER_COUNT {
+                if prep_fn(handle, &mut hdrs[i], hdr_size) == 0 {
+                    prepared[i] = true;
+                    if write_fn(handle, &mut hdrs[i], hdr_size) == 0 {
+                        active_bufs += 1;
+                    }
                 }
+            }
 
+            while active_bufs > 0 && !stop_flag.load(Ordering::Acquire) {
+                let mut submitted = false;
                 for i in 0..BUFFER_COUNT {
-                    let _ = prep_fn(handle, &mut hdrs[i], hdr_size);
-                    let _ = write_fn(handle, &mut hdrs[i], hdr_size);
-                }
-
-                while !stop_flag.load(Ordering::Acquire) {
-                    let mut submitted = false;
-                    for i in 0..BUFFER_COUNT {
-                        if (hdrs[i].dw_flags & WHDR_DONE) != 0 {
-                            if let Ok(mut guard) = mixer.lock() {
-                                guard.render(&mut float_scratch);
-                            } else {
-                                for s in float_scratch.iter_mut() {
-                                    *s = 0.0;
-                                }
-                            }
-                            for (dst, &src) in pcm_bufs[i].iter_mut().zip(float_scratch.iter()) {
-                                *dst = (src.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                            }
-                            let _ = write_fn(handle, &mut hdrs[i], hdr_size);
+                    if !prepared[i] {
+                        continue;
+                    }
+                    let flags = unsafe { ptr::read_volatile(&hdrs[i].dw_flags as *const u32) };
+                    if (flags & WHDR_DONE) != 0 {
+                        let mut guard = mixer.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.render(&mut float_scratch);
+                        drop(guard);
+                        for (dst, &src) in pcm_bufs[i].iter_mut().zip(float_scratch.iter()) {
+                            *dst = (src.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                        }
+                        if write_fn(handle, &mut hdrs[i], hdr_size) == 0 {
                             submitted = true;
                         }
                     }
-                    if !submitted {
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
                 }
+                if !submitted {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
 
-                let _ = reset_fn(handle);
-                for i in 0..BUFFER_COUNT {
+            let _ = reset_fn(handle);
+            for i in 0..BUFFER_COUNT {
+                if prepared[i] {
                     let _ = unprep_fn(handle, &mut hdrs[i], hdr_size);
                 }
-                let _ = close_fn(handle);
-            });
+            }
+            let _ = close_fn(handle);
+        });
 
-            Ok((
-                WindowsOutput {
-                    stopping,
-                    worker: Some(worker),
-                },
-                AudioBackend::WinMm,
-            ))
-        }
+        Ok((
+            WindowsOutput {
+                stopping,
+                worker: Some(worker),
+            },
+            AudioBackend::WinMm,
+        ))
     }
 }
 

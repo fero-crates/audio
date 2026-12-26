@@ -159,7 +159,12 @@ impl WavStreamInner {
                 }
             }
 
-            let next_pos = body_pos + chunk_size + (chunk_size & 1);
+            let padded = chunk_size
+                .checked_add(chunk_size & 1)
+                .ok_or_else(|| AudioError::InvalidFormat("WAV chunk size overflow".to_string()))?;
+            let next_pos = body_pos.checked_add(padded).ok_or_else(|| {
+                AudioError::InvalidFormat("WAV chunk offset overflow".to_string())
+            })?;
             src.seek_to(next_pos)?;
         }
 
@@ -818,11 +823,10 @@ impl StreamDecoder for MemoryStreamInner {
 ///
 /// # Example
 /// ```fero
-/// use audio::{Mixer, PlayOptions, SoundData, SoundStream, codec::wav::encode_wav_pcm16};
+/// use audio::{Mixer, PlayOptions, SoundData, SoundStream};
 ///
 /// let clip = SoundData::new(vec![0.4; 960], 48_000, 2).unwrap();
-/// let wav_bytes = encode_wav_pcm16(&clip);
-/// let stream = SoundStream::from_bytes(wav_bytes).unwrap();
+/// let stream = SoundStream::from_sound_data(clip);
 ///
 /// let mut mixer = Mixer::new(48_000);
 /// mixer.play_stream_with(stream, PlayOptions::music());

@@ -1,15 +1,4 @@
-use audio::{
-    codec::{
-        flac::{decode_flac, encode_flac_pcm16},
-        qoa::{decode_qoa, encode_qoa},
-        wav::{decode_wav, encode_wav_f32, encode_wav_pcm16},
-    },
-    prelude::*,
-    synth::{
-        Envelope, Waveform, chord, sfx_click, sfx_coin, sfx_explosion, sfx_jump, sfx_laser, sweep,
-        tone,
-    },
-};
+use audio::prelude::*;
 
 #[test]
 fn sound_data_validation_and_metadata() {
@@ -24,6 +13,14 @@ fn sound_data_validation_and_metadata() {
     assert_eq!(clip.frame_count(), 2);
     assert!(clip.peak_amplitude() > 0.99);
     assert!((clip.duration_secs() - (2.0 / 44_100.0)).abs() < 1e-9);
+}
+
+#[test]
+fn audio_error_implements_std_error_and_from_io() {
+    let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "missing clip");
+    let audio_err: AudioError = io_err.into();
+    let err_ref: &dyn std::error::Error = &audio_err;
+    assert!(err_ref.to_string().contains("missing clip"));
 }
 
 #[test]
@@ -105,6 +102,20 @@ fn mixer_fade_in_fade_out_looping_and_resampling() {
 }
 
 #[test]
+fn mixer_fade_out_completes_while_master_muted() {
+    let clip = SoundData::new(vec![0.6; 4800], 48_000, 1).unwrap();
+    let mut mixer = Mixer::new(48_000);
+    let id = mixer.play_with(&clip, PlayOptions::music());
+    mixer.set_master_volume(0.0);
+    mixer.fade_out(id, 0.005); // 240 frames
+
+    let mut block = vec![0.0f32; 1024]; // 512 frames
+    mixer.render(&mut block);
+    assert_eq!(mixer.state(id), PlaybackState::Stopped);
+    assert_eq!(mixer.active_voice_count(), 0);
+}
+
+#[test]
 fn mixer_soft_limiter_prevents_hard_clipping() {
     let loud = SoundData::new(vec![0.9; 512], 48_000, 2).unwrap();
     let mut mixer = Mixer::new(48_000);
@@ -142,15 +153,19 @@ fn spatial_2d_and_3d_attenuation_and_pan() {
     assert!((p3 + 1.0).abs() < 0.001);
 }
 
+#[cfg(feature = "wav")]
 #[test]
 fn wav_pcm16_and_float32_roundtrip_and_auto_detect() {
-    let src = chord(
-        Waveform::Sine,
-        &[261.63, 329.63, 392.0],
-        0.05,
-        44_100,
-        Envelope::default(),
-    );
+    use audio::codec::wav::{decode_wav, encode_wav_f32, encode_wav_pcm16};
+
+    let mut samples = Vec::with_capacity(2205 * 2);
+    for i in 0..2205usize {
+        let t = (i as f32) / 44_100.0;
+        let s = (t * 2.0 * std::f32::consts::PI * 330.0).sin() * 0.6;
+        samples.push(s);
+        samples.push(s * 0.8);
+    }
+    let src = SoundData::new(samples, 44_100, 2).unwrap();
 
     let wav16 = encode_wav_pcm16(&src);
     let dec16 = SoundData::from_bytes(&wav16).unwrap();
@@ -177,15 +192,22 @@ fn wav_pcm16_and_float32_roundtrip_and_auto_detect() {
     assert!(decode_wav(b"NOT_A_WAV").is_err());
 }
 
+#[cfg(feature = "qoa")]
 #[test]
 fn qoa_roundtrip_compression_and_quality() {
-    let src = chord(
-        Waveform::Sine,
-        &[220.0, 330.0, 440.0],
-        0.2,
-        48_000,
-        Envelope::default(),
-    );
+    use audio::codec::qoa::{decode_qoa, encode_qoa};
+
+    let mut samples = Vec::with_capacity(9600 * 2);
+    for i in 0..9600usize {
+        let t = (i as f32) / 48_000.0;
+        let s = ((t * 2.0 * std::f32::consts::PI * 220.0).sin()
+            + (t * 2.0 * std::f32::consts::PI * 330.0).sin()
+            + (t * 2.0 * std::f32::consts::PI * 440.0).sin())
+            * 0.25;
+        samples.push(s);
+        samples.push(s);
+    }
+    let src = SoundData::new(samples, 48_000, 2).unwrap();
     let encoded = encode_qoa(&src).unwrap();
     let wav_size = src.samples().len() * 2;
     // QOA should be at least 3.5x smaller than raw 16-bit PCM
@@ -207,16 +229,20 @@ fn qoa_roundtrip_compression_and_quality() {
     assert!(decode_qoa(b"bad").is_err());
 }
 
+#[cfg(feature = "flac")]
 #[test]
 fn flac_lossless_roundtrip_and_auto_detect() {
-    let src = chord(
-        Waveform::Triangle,
-        &[261.63, 392.0],
-        0.08,
-        44_100,
-        Envelope::default(),
-    );
-    let encoded = encode_flac_pcm16(&src).unwrap();
+    use audio::codec::flac::decode_flac;
+
+    let mut samples = Vec::with_capacity(3528 * 2);
+    for i in 0..3528usize {
+        let t = (i as f32) / 44_100.0;
+        let s = (t * 2.0 * std::f32::consts::PI * 261.63).sin() * 0.5;
+        samples.push(s);
+        samples.push(s * 0.75);
+    }
+    let src = SoundData::new(samples, 44_100, 2).unwrap();
+    let encoded = src.to_flac_bytes().unwrap();
     // Should compress smaller than uncompressed 16-bit PCM
     assert!(encoded.len() < src.samples().len() * 2);
 
@@ -235,8 +261,13 @@ fn flac_lossless_roundtrip_and_auto_detect() {
     assert!(decode_flac(b"bad").is_err());
 }
 
+#[cfg(feature = "synth")]
 #[test]
 fn synth_presets_produce_non_silent_audio() {
+    use audio::synth::{
+        Envelope, Waveform, sfx_click, sfx_coin, sfx_explosion, sfx_jump, sfx_laser, sweep, tone,
+    };
+
     let clips = [
         tone(Waveform::Sine, 440.0, 0.05, 48_000, Envelope::default()),
         sweep(
@@ -263,8 +294,8 @@ fn synth_presets_produce_non_silent_audio() {
 fn headless_and_optional_native_audio_engine_smoke() {
     let engine = AudioEngine::new_headless(48_000);
     assert_eq!(engine.backend(), AudioBackend::Headless);
-    let coin = sfx_coin(48_000);
-    let id = engine.play(&coin);
+    let tone = SoundData::new(vec![0.4; 2048], 48_000, 1).unwrap();
+    let id = engine.play(&tone);
     assert_eq!(engine.state(id), PlaybackState::Playing);
 
     let mut out = vec![0.0f32; 512];
@@ -274,15 +305,25 @@ fn headless_and_optional_native_audio_engine_smoke() {
 
     // Best-effort real OS audio device test (passes gracefully on headless CI runners)
     if let Ok(live) = AudioEngine::new() {
-        let click = sfx_click(live.sample_rate());
+        let click = SoundData::new(vec![0.2; 256], live.sample_rate(), 1).unwrap();
         live.set_master_volume(0.0); // keep automated test runs quiet
         let _ = live.play(&click);
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
 }
 
+#[cfg(all(feature = "wav", feature = "qoa", feature = "flac", feature = "synth"))]
 #[test]
 fn streaming_wav_qoa_flac_matches_full_decode_and_loops() {
+    use audio::{
+        codec::{
+            flac::{decode_flac, encode_flac_pcm16},
+            qoa::{decode_qoa, encode_qoa},
+            wav::{decode_wav, encode_wav_pcm16},
+        },
+        synth::{Envelope, Waveform, chord},
+    };
+
     let src = chord(
         Waveform::Triangle,
         &[220.0, 330.0, 440.0],
@@ -376,9 +417,16 @@ fn streaming_wav_qoa_flac_matches_full_decode_and_loops() {
     assert_eq!(engine.state(id), PlaybackState::Stopped);
 }
 
+#[cfg(all(feature = "wav", feature = "qoa", feature = "flac"))]
 #[test]
 fn stream_loop_region_seek_and_flac_trailing_bytes() {
-    // Build a 2-part clip at 10 kHz (or 48 kHz): first 480 frames = 0.1, next 480 frames = 0.7
+    use audio::codec::{
+        flac::{decode_flac, encode_flac_pcm16},
+        qoa::encode_qoa,
+        wav::encode_wav_pcm16,
+    };
+
+    // Build a 2-part clip at 48 kHz: first 480 frames = 0.1, next 480 frames = 0.7
     let mut samples = Vec::with_capacity(960 * 2);
     for _ in 0..480 {
         samples.push(0.1);

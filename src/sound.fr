@@ -161,6 +161,22 @@ impl SoundData {
         crate::codec::flac::decode_flac(&bytes)
     }
 
+    /// Encodes this clip as a lossless 16-bit FLAC byte buffer.
+    ///
+    /// # Example
+    /// ```fero
+    /// use audio::SoundData;
+    ///
+    /// let clip = SoundData::new(vec![0.0, 0.25, -0.25, 0.5], 44_100, 2).unwrap();
+    /// let flac = clip.to_flac_bytes().unwrap();
+    /// let decoded = SoundData::from_flac_bytes(&flac).unwrap();
+    /// assert_eq!(decoded.frame_count(), 2);
+    /// ```
+    #[cfg(feature = "flac")]
+    pub fn to_flac_bytes(&self) -> AudioResult<Vec<u8>> {
+        crate::codec::flac::encode_flac_pcm16(self)
+    }
+
     /// Returns the interleaved `f32` sample slice.
     #[inline]
     pub fn samples(&self) -> &[f32] {

@@ -1,6 +1,6 @@
 //! Error types returned by audio decoding, encoding, and playback operations.
 
-use std::fmt;
+use std::{error, fmt, io};
 
 /// Convenient result alias for fallible audio operations.
 pub type AudioResult<T> = Result<T, AudioError>;
@@ -29,5 +29,13 @@ impl fmt::Display for AudioError {
             AudioError::InvalidParameter(msg) => write!(f, "invalid audio parameter: {}", msg),
             AudioError::Device(msg) => write!(f, "audio device error: {}", msg),
         }
+    }
+}
+
+impl error::Error for AudioError {}
+
+impl From<io::Error> for AudioError {
+    fn from(e: io::Error) -> AudioError {
+        AudioError::Io(e.to_string())
     }
 }

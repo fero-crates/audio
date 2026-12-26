@@ -326,7 +326,19 @@ pub(crate) fn decode_flac_frame(
         }
     };
 
-    let _header_crc8 = br.read_u32(8)?;
+    if frame_bps == 0 || frame_bps > 32 {
+        return Err(AudioError::InvalidFormat(
+            "invalid FLAC frame bit depth".to_string(),
+        ));
+    }
+
+    let hdr_len = br.bytes_consumed();
+    let header_crc8 = br.read_u32(8)? as u8;
+    if crc8_flac(&buf[..hdr_len]) != header_crc8 {
+        return Err(AudioError::InvalidFormat(
+            "FLAC frame header CRC-8 mismatch".to_string(),
+        ));
+    }
 
     let frame_ch = if ch_assign <= 7 {
         (ch_assign + 1) as usize
@@ -373,7 +385,13 @@ pub(crate) fn decode_flac_frame(
     }
 
     br.align_byte();
-    let _footer_crc16 = br.read_u32(16)?;
+    let frame_body_len = br.bytes_consumed();
+    let footer_crc16 = br.read_u32(16)? as u16;
+    if crc16_flac(&buf[..frame_body_len]) != footer_crc16 {
+        return Err(AudioError::InvalidFormat(
+            "FLAC frame footer CRC-16 mismatch".to_string(),
+        ));
+    }
 
     let denom = ((1u64 << (frame_bps - 1)) as f64) as f32;
     out_samples.reserve(block_size * frame_ch);
@@ -519,13 +537,19 @@ fn decode_residual(br: &mut BitReader<'_>, out: &mut [i32], pred_order: usize) -
             }
         } else {
             for _ in 0..count {
-                let q = br.read_unary()?;
-                let r = br.read_u32(rice_param)?;
+                let q = br.read_unary()? as u64;
+                let r = br.read_u32(rice_param)? as u64;
                 let folded = (q << rice_param) | r;
-                let signed = if (folded & 1) == 0 {
-                    (folded >> 1) as i32
+                if folded > (u32::MAX as u64) {
+                    return Err(AudioError::InvalidFormat(
+                        "FLAC Rice residual overflow".to_string(),
+                    ));
+                }
+                let folded32 = folded as u32;
+                let signed = if (folded32 & 1) == 0 {
+                    (folded32 >> 1) as i32
                 } else {
-                    -((folded >> 1) as i32) - 1
+                    -((folded32 >> 1) as i32) - 1
                 };
                 if cursor < block_size {
                     out[cursor] = signed;
@@ -611,6 +635,45 @@ impl BitWriter {
         if self.bits_used > 0 {
             let pad = 8 - self.bits_used;
             self.write_bits(0, pad);
+        }
+    }
+
+    fn write_utf8_u64(&mut self, val: u64) {
+        if val < 0x80 {
+            self.write_bits(val, 8);
+        } else if val < 0x800 {
+            self.write_bits(0xC0 | (val >> 6), 8);
+            self.write_bits(0x80 | (val & 0x3F), 8);
+        } else if val < 0x1_0000 {
+            self.write_bits(0xE0 | (val >> 12), 8);
+            self.write_bits(0x80 | ((val >> 6) & 0x3F), 8);
+            self.write_bits(0x80 | (val & 0x3F), 8);
+        } else if val < 0x20_0000 {
+            self.write_bits(0xF0 | (val >> 18), 8);
+            self.write_bits(0x80 | ((val >> 12) & 0x3F), 8);
+            self.write_bits(0x80 | ((val >> 6) & 0x3F), 8);
+            self.write_bits(0x80 | (val & 0x3F), 8);
+        } else if val < 0x400_0000 {
+            self.write_bits(0xF8 | (val >> 24), 8);
+            self.write_bits(0x80 | ((val >> 18) & 0x3F), 8);
+            self.write_bits(0x80 | ((val >> 12) & 0x3F), 8);
+            self.write_bits(0x80 | ((val >> 6) & 0x3F), 8);
+            self.write_bits(0x80 | (val & 0x3F), 8);
+        } else if val < 0x8000_0000 {
+            self.write_bits(0xFC | (val >> 30), 8);
+            self.write_bits(0x80 | ((val >> 24) & 0x3F), 8);
+            self.write_bits(0x80 | ((val >> 18) & 0x3F), 8);
+            self.write_bits(0x80 | ((val >> 12) & 0x3F), 8);
+            self.write_bits(0x80 | ((val >> 6) & 0x3F), 8);
+            self.write_bits(0x80 | (val & 0x3F), 8);
+        } else {
+            self.write_bits(0xFE, 8);
+            self.write_bits(0x80 | ((val >> 30) & 0x3F), 8);
+            self.write_bits(0x80 | ((val >> 24) & 0x3F), 8);
+            self.write_bits(0x80 | ((val >> 18) & 0x3F), 8);
+            self.write_bits(0x80 | ((val >> 12) & 0x3F), 8);
+            self.write_bits(0x80 | ((val >> 6) & 0x3F), 8);
+            self.write_bits(0x80 | (val & 0x3F), 8);
         }
     }
 }
@@ -709,17 +772,8 @@ pub fn encode_flac_pcm16(sound: &SoundData) -> AudioResult<Vec<u8>> {
         bw.write_bits(4, 3);
         bw.write_bits(0, 1);
 
-        // UTF-8 coded frame number
-        if frame_num < 0x80 {
-            bw.write_bits(frame_num, 8);
-        } else if frame_num < 0x800 {
-            bw.write_bits(0xC0 | (frame_num >> 6), 8);
-            bw.write_bits(0x80 | (frame_num & 0x3F), 8);
-        } else {
-            bw.write_bits(0xE0 | (frame_num >> 12), 8);
-            bw.write_bits(0x80 | ((frame_num >> 6) & 0x3F), 8);
-            bw.write_bits(0x80 | (frame_num & 0x3F), 8);
-        }
+        // UTF-8 coded frame number (1..=7 bytes, RFC 9639)
+        bw.write_utf8_u64(frame_num);
 
         // Explicit 16-bit block size - 1
         bw.write_bits((bs - 1) as u64, 16);
@@ -797,4 +851,55 @@ pub fn encode_flac_pcm16(sound: &SoundData) -> AudioResult<Vec<u8>> {
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_coded_integer_roundtrip_all_widths() {
+        let cases: [u64; 14] = [
+            0,
+            0x7F,
+            0x80,
+            0x7FF,
+            0x800,
+            0xFFFF,
+            0x1_0000,
+            0x1F_FFFF,
+            0x20_0000,
+            0x3FF_FFFF,
+            0x400_0000,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            0xF_FFFF_FFFF,
+        ];
+        for &val in cases.iter() {
+            let mut bw = BitWriter::new();
+            bw.write_utf8_u64(val);
+            let mut br = BitReader::new(&bw.bytes, 0);
+            assert_eq!(br.read_utf8_u64().unwrap(), val);
+            assert_eq!(br.bytes_consumed(), bw.bytes.len());
+        }
+    }
+
+    #[test]
+    fn flac_detects_header_and_footer_crc_corruption() {
+        let clip = SoundData::new(vec![0.1, -0.2, 0.3, -0.4, 0.5, -0.6], 44_100, 2).unwrap();
+        let encoded = encode_flac_pcm16(&clip).unwrap();
+        assert!(decode_flac(&encoded).is_ok());
+
+        // Corrupt last byte (footer CRC-16)
+        let mut bad_footer = encoded.clone();
+        let last = bad_footer.len() - 1;
+        bad_footer[last] ^= 0x01;
+        assert!(decode_flac(&bad_footer).is_err());
+
+        // Corrupt header CRC-8 byte (frame starts right after 4 + 4 + 34 = 42 bytes,
+        // header is 4 fixed bytes + 1-byte frame_num + 2-byte block size = 7 bytes, CRC-8 at 49)
+        let mut bad_header = encoded.clone();
+        bad_header[49] ^= 0x01;
+        assert!(decode_flac(&bad_header).is_err());
+    }
 }

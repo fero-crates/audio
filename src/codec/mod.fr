@@ -13,7 +13,7 @@ pub mod wav;
 #[cfg(feature = "qoa")]
 pub mod qoa;
 
-/// Free Lossless Audio Codec (FLAC) stream decoder.
+/// Free Lossless Audio Codec (FLAC) decoder and encoder.
 #[cfg(feature = "flac")]
 pub mod flac;
 

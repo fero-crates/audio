@@ -1137,6 +1137,25 @@ impl Mixer {
             if v.paused {
                 continue;
             }
+            if v.volume_step != 0.0 {
+                let next_vol = v.volume + v.volume_step * (frames as f32);
+                let reached = if v.volume_step > 0.0 {
+                    next_vol >= v.target_volume
+                } else {
+                    next_vol <= v.target_volume
+                };
+                if reached {
+                    v.volume = v.target_volume;
+                    v.volume_step = 0.0;
+                    if v.stop_on_fade_end {
+                        v.stopped = true;
+                        any_stopped = true;
+                        continue;
+                    }
+                } else {
+                    v.volume = next_vol;
+                }
+            }
             let step_frames = ((v.source_sample_rate() as f64) / out_rate_f64) * (v.pitch as f64);
             v.advance_step(step_frames * (frames as f64));
             if v.stopped {

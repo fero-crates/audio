@@ -13,7 +13,7 @@ mod windows;
 #[cfg(all(target_os = "linux", feature = "playback"))]
 mod linux;
 
-#[cfg(all(target_arch = "wasm32", feature = "playback"))]
+#[cfg(all(target_arch = "wasm32", target_os = "js", feature = "playback"))]
 mod web;
 
 pub(crate) struct PlatformOutput {
@@ -23,7 +23,7 @@ pub(crate) struct PlatformOutput {
     _inner: windows::WindowsOutput,
     #[cfg(all(target_os = "linux", feature = "playback"))]
     _inner: linux::LinuxOutput,
-    #[cfg(all(target_arch = "wasm32", feature = "playback"))]
+    #[cfg(all(target_arch = "wasm32", target_os = "js", feature = "playback"))]
     _inner: web::WebOutput,
 }
 
@@ -58,7 +58,7 @@ impl PlatformOutput {
         Ok((PlatformOutput { _inner: inner }, backend))
     }
 
-    #[cfg(all(target_arch = "wasm32", feature = "playback"))]
+    #[cfg(all(target_arch = "wasm32", target_os = "js", feature = "playback"))]
     pub(crate) fn open(
         mixer: Arc<Mutex<Mixer>>,
         sample_rate: u32,
@@ -74,7 +74,7 @@ impl PlatformOutput {
             target_os = "macos",
             target_os = "windows",
             target_os = "linux",
-            target_arch = "wasm32",
+            all(target_arch = "wasm32", target_os = "js"),
         )
     )))]
     pub(crate) fn open(

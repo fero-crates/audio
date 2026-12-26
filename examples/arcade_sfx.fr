@@ -10,14 +10,15 @@
 //!
 //! Pass `--headless` to verify the full mix offline without opening speakers.
 
-use std::time::Duration;
-
-use audio::{
-    prelude::*,
-    synth::{Envelope, Waveform, chord, sfx_coin, sfx_explosion, sfx_jump, sfx_laser},
-};
-
+#[cfg(feature = "synth")]
 fn main() {
+    use std::time::Duration;
+
+    use audio::{
+        prelude::*,
+        synth::{Envelope, Waveform, chord, sfx_coin, sfx_explosion, sfx_jump, sfx_laser},
+    };
+
     let headless = std::env::args().any(|a| a == "--headless");
     let silent = std::env::args().any(|a| a == "--silent");
     let engine = if headless {
@@ -120,4 +121,9 @@ fn main() {
     std::thread::sleep(Duration::from_millis(1150));
 
     println!("Done!");
+}
+
+#[cfg(not(feature = "synth"))]
+fn main() {
+    println!("Enable feature `synth` to run this example.");
 }
