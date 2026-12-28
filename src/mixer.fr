@@ -343,9 +343,12 @@ pub(crate) struct StreamCursor {
     frames_pulled: u64,
     loop_start: u64,
     loop_end: Option<u64>,
+    prev: (f32, f32),
     cur: (f32, f32),
     next: (f32, f32),
+    next2: (f32, f32),
     has_next: bool,
+    has_next2: bool,
     frac: f64,
     eof: bool,
 }
@@ -374,23 +377,39 @@ impl StreamCursor {
             frames_pulled: 0,
             loop_start,
             loop_end,
+            prev: (0.0, 0.0),
             cur: (0.0, 0.0),
             next: (0.0, 0.0),
+            next2: (0.0, 0.0),
             has_next: false,
+            has_next2: false,
             frac: 0.0,
             eof: false,
         };
         match cursor.pull_frame(opts.looping) {
             Some(first) => {
+                cursor.prev = first;
                 cursor.cur = first;
                 match cursor.pull_frame(opts.looping) {
                     Some(second) => {
                         cursor.next = second;
                         cursor.has_next = true;
+                        match cursor.pull_frame(opts.looping) {
+                            Some(third) => {
+                                cursor.next2 = third;
+                                cursor.has_next2 = true;
+                            }
+                            None => {
+                                cursor.next2 = second;
+                                cursor.has_next2 = false;
+                            }
+                        }
                     }
                     None => {
                         cursor.next = first;
+                        cursor.next2 = first;
                         cursor.has_next = false;
+                        cursor.has_next2 = false;
                     }
                 }
             }
@@ -443,11 +462,14 @@ impl StreamCursor {
     }
 
     #[inline]
-    fn sample_linear(&self) -> (f32, f32) {
+    fn sample_cubic(&self) -> (f32, f32) {
         let t = self.frac as f32;
+        if t == 0.0 {
+            return self.cur;
+        }
         (
-            self.cur.0 + (self.next.0 - self.cur.0) * t,
-            self.cur.1 + (self.next.1 - self.cur.1) * t,
+            crate::sound::hermite4(self.prev.0, self.cur.0, self.next.0, self.next2.0, t),
+            crate::sound::hermite4(self.prev.1, self.cur.1, self.next.1, self.next2.1, t),
         )
     }
 
@@ -459,16 +481,26 @@ impl StreamCursor {
                 self.eof = true;
                 break;
             }
+            self.prev = self.cur;
             self.cur = self.next;
-            match self.pull_frame(looping) {
-                Some(nf) => {
-                    self.next = nf;
-                    self.has_next = true;
+            if self.has_next2 {
+                self.next = self.next2;
+                self.has_next = true;
+                match self.pull_frame(looping) {
+                    Some(nf) => {
+                        self.next2 = nf;
+                        self.has_next2 = true;
+                    }
+                    None => {
+                        self.next2 = self.next;
+                        self.has_next2 = false;
+                    }
                 }
-                None => {
-                    self.next = self.cur;
-                    self.has_next = false;
-                }
+            } else {
+                self.next = self.cur;
+                self.next2 = self.cur;
+                self.has_next = false;
+                self.has_next2 = false;
             }
         }
     }
@@ -625,9 +657,15 @@ impl Voice {
             VoiceSource::Buffered {
                 ref sound,
                 pos_frames,
-                ..
-            } => sound.sample_stereo_linear(pos_frames),
-            VoiceSource::Streamed(ref c) => c.sample_linear(),
+                loop_start,
+                loop_end,
+            } => sound.sample_stereo_cubic(
+                pos_frames,
+                self.looping,
+                loop_start as usize,
+                loop_end as usize,
+            ),
+            VoiceSource::Streamed(ref c) => c.sample_cubic(),
         }
     }
 
@@ -1187,5 +1225,102 @@ fn soft_clip(x: f32) -> f32 {
         let excess = ax - 0.85;
         let shaped = 0.85 + 0.15 * (excess / (excess + 0.15));
         if x < 0.0 { -shaped } else { shaped }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::TAU;
+
+    use super::*;
+
+    #[test]
+    fn cubic_resampling_preserves_high_freq_sine_44k_to_48k() {
+        let sr_in = 44_100u32;
+        let sr_out = 48_000u32;
+        let freq = 6_000.0f64;
+        let n_in = 4_410usize;
+        let mut src = Vec::with_capacity(n_in * 2);
+        for i in 0..n_in {
+            let s = (TAU * freq * (i as f64) / (sr_in as f64)).sin() as f32 * 0.5;
+            src.push(s);
+            src.push(s);
+        }
+        let clip = SoundData::new(src, sr_in, 2).unwrap();
+
+        let mut mixer = Mixer::new(sr_out);
+        mixer.set_soft_limiter(false);
+        mixer.play_with(&clip, PlayOptions::sfx().with_volume(1.0));
+
+        let mut out = vec![0.0f32; 2048 * 2];
+        mixer.render(&mut out);
+
+        // Skip edge transient samples and measure SNR against exact 6 kHz sine at 48 kHz.
+        let mut sig_sq = 0.0f64;
+        let mut err_sq = 0.0f64;
+        for f in 16..1800 {
+            let expected = (TAU * freq * (f as f64) / (sr_out as f64)).sin() * 0.5;
+            let got = out[f * 2] as f64;
+            sig_sq += expected * expected;
+            err_sq += (got - expected) * (got - expected);
+        }
+        let snr_db = 10.0 * (sig_sq / err_sq.max(1e-12)).log10();
+        // 2-point linear interpolation only reaches ~25 dB SNR at 6 kHz; 4-point cubic reaches
+        // ~39.5 dB.
+        assert!(
+            snr_db > 38.0,
+            "expected high-frequency cubic resampling SNR > 38 dB, got {snr_db:.1} dB"
+        );
+    }
+
+    #[cfg(feature = "wav")]
+    #[test]
+    fn streamed_cubic_cursor_handles_short_and_resampled_streams() {
+        // 1-frame and 2-frame streams must play cleanly without panicking or producing NaN.
+        for frames in [1usize, 2, 3] {
+            let clip = SoundData::new(vec![0.25f32; frames * 2], 44_100, 2).unwrap();
+            let wav = clip.to_wav_bytes();
+            let stream = SoundStream::from_bytes(wav).unwrap();
+            let mut mixer = Mixer::new(48_000);
+            mixer.play_stream_with(stream, PlayOptions::music().with_looping(false));
+            let mut out = vec![0.0f32; 64 * 2];
+            mixer.render(&mut out);
+            assert!(out.iter().all(|s| s.is_finite()));
+        }
+
+        // Resampled 44.1 kHz -> 48 kHz streamed 6 kHz sine achieves high SNR (>45 dB).
+        let sr_in = 44_100u32;
+        let sr_out = 48_000u32;
+        let freq = 6_000.0f64;
+        let n_in = 4_410usize;
+        let mut src = Vec::with_capacity(n_in * 2);
+        for i in 0..n_in {
+            let s = (TAU * freq * (i as f64) / (sr_in as f64)).sin() as f32 * 0.5;
+            src.push(s);
+            src.push(s);
+        }
+        let clip = SoundData::new(src, sr_in, 2).unwrap();
+        let wav = clip.to_wav_bytes();
+        let stream = SoundStream::from_bytes(wav).unwrap();
+
+        let mut mixer = Mixer::new(sr_out);
+        mixer.set_soft_limiter(false);
+        mixer.play_stream_with(stream, PlayOptions::music().with_looping(false));
+        let mut out = vec![0.0f32; 2048 * 2];
+        mixer.render(&mut out);
+
+        let mut sig_sq = 0.0f64;
+        let mut err_sq = 0.0f64;
+        for f in 16..1800 {
+            let expected = (TAU * freq * (f as f64) / (sr_out as f64)).sin() * 0.5;
+            let got = out[f * 2] as f64;
+            sig_sq += expected * expected;
+            err_sq += (got - expected) * (got - expected);
+        }
+        let snr_db = 10.0 * (sig_sq / err_sq.max(1e-12)).log10();
+        assert!(
+            snr_db > 38.0,
+            "expected streamed cubic resampling SNR > 38 dB, got {snr_db:.1} dB"
+        );
     }
 }

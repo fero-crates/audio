@@ -236,23 +236,53 @@ impl SoundData {
     }
 
     /// Samples a stereo `(left, right)` frame at fractional frame index `pos` using
-    /// linear interpolation for click-free resampling and pitch shifting.
+    /// 4-point cubic Hermite (Catmull-Rom) interpolation for low-aliasing resampling
+    /// and pitch shifting.
     #[inline]
-    pub(crate) fn sample_stereo_linear(&self, pos: f64) -> (f32, f32) {
+    pub(crate) fn sample_stereo_cubic(
+        &self,
+        pos: f64,
+        looping: bool,
+        loop_start: usize,
+        loop_end: usize,
+    ) -> (f32, f32) {
         let frames = self.frame_count();
         if frames == 0 {
             return (0.0, 0.0);
         }
         let max_idx = frames - 1;
         let clamped = pos.clamp(0.0, max_idx as f64);
-        let i0 = clamped as usize;
-        let i1 = if i0 < max_idx { i0 + 1 } else { max_idx };
-        let frac = (clamped - (i0 as f64)) as f32;
+        let i1 = clamped as usize;
+        let frac = (clamped - (i1 as f64)) as f32;
         let ch = self.channels as usize;
+
+        if frac == 0.0 {
+            return self.frame_stereo(i1, ch);
+        }
+
+        let (i0, i2, i3) = if looping && loop_end > loop_start && loop_end <= frames {
+            let len = loop_end - loop_start;
+            let wrap = |idx: isize| -> usize {
+                let rel = (idx - loop_start as isize).rem_euclid(len as isize) as usize;
+                loop_start + rel
+            };
+            let base = i1 as isize;
+            (wrap(base - 1), wrap(base + 1), wrap(base + 2))
+        } else {
+            let i0 = i1.saturating_sub(1);
+            let i2 = (i1 + 1).min(max_idx);
+            let i3 = (i1 + 2).min(max_idx);
+            (i0, i2, i3)
+        };
 
         let (l0, r0) = self.frame_stereo(i0, ch);
         let (l1, r1) = self.frame_stereo(i1, ch);
-        (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+        let (l2, r2) = self.frame_stereo(i2, ch);
+        let (l3, r3) = self.frame_stereo(i3, ch);
+        (
+            hermite4(l0, l1, l2, l3, frac),
+            hermite4(r0, r1, r2, r3, frac),
+        )
     }
 
     #[inline]
@@ -265,4 +295,14 @@ impl SoundData {
             (self.samples[base], self.samples[base + 1])
         }
     }
+}
+
+/// 4-point Catmull-Rom cubic Hermite interpolation at `t` in `[0.0, 1.0]` between `y1` and `y2`.
+#[inline]
+pub(crate) fn hermite4(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let c0 = y1;
+    let c1 = 0.5 * (y2 - y0);
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    ((c3 * t + c2) * t + c1) * t + c0
 }
