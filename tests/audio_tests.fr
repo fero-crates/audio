@@ -530,7 +530,7 @@ fn stream_from_file_range_and_custom_reader() {
 
     // Build a synthetic packed container file with garbage prefix/separators/suffix
     let mut container = Vec::new();
-    container.extend_from_slice(b"FAKEPAK_HEADER_PADDING_0123456789");
+    container.extend_from_slice(b"CONTAINER_HEADER_PADDING_01234567");
     let wav_off = container.len() as u64;
     container.extend_from_slice(&wav_bytes);
     container.extend_from_slice(b"SEP1");
@@ -541,7 +541,7 @@ fn stream_from_file_range_and_custom_reader() {
     container.extend_from_slice(&flac_bytes);
     container.extend_from_slice(b"TRAILING_GARBAGE_NEVER_READ");
 
-    let tmp = std::env::temp_dir().join("fero_audio_file_range_test.pak");
+    let tmp = std::env::temp_dir().join("fero_audio_file_range_test.bin");
     std::fs::write(&tmp, &container).unwrap();
 
     let mut probe = vec![0.0f32; 32];

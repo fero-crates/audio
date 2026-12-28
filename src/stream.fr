@@ -939,8 +939,8 @@ impl SoundStream {
         SoundStream::open_auto(&mut src)
     }
 
-    /// Opens a byte range `[offset, offset + len)` within a larger file on disk (such as a game
-    /// `.pak` archive) and auto-detects WAV, QOA, or FLAC for zero-copy streaming playback.
+    /// Opens a byte range `[offset, offset + len)` within a larger container file on disk and
+    /// auto-detects WAV, QOA, or FLAC for zero-copy streaming playback.
     ///
     /// All reads and seeks are strictly clamped to `[offset, offset + len)`, so adjacent entries
     /// in the container file are never read.
@@ -949,8 +949,8 @@ impl SoundStream {
     /// ```fero,no_run
     /// use audio::SoundStream;
     ///
-    /// // Stream an uncompressed QOA entry stored at bytes 4096..2_048_000 inside `base.pak`.
-    /// let stream = SoundStream::from_file_range("mods/base.pak", 4096, 2_043_904).unwrap();
+    /// // Stream an embedded audio entry stored at bytes 4096..2_048_000 inside a container file.
+    /// let stream = SoundStream::from_file_range("assets/bundle.bin", 4096, 2_043_904).unwrap();
     /// ```
     pub fn from_file_range<P: AsRef<Path>>(
         path: P,
