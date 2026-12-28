@@ -6,7 +6,7 @@ Cross-platform, pure-Fero real-time audio playback, multi-bus mixing, spatial so
 
 - **Buffered SFX (`SoundData`) + Streaming BGM (`SoundStream`)**:
   - `SoundData` keeps short SFX decoded in `Arc<Vec<f32>>` for zero-latency polyphonic triggering.
-  - `SoundStream` decodes long WAV / QOA / FLAC tracks incrementally frame-by-frame from disk or compressed bytes (~a few KB of RAM), with seamless looping, resampling, panning, and fading.
+  - `SoundStream` decodes long WAV / QOA / FLAC tracks incrementally frame-by-frame from disk (`from_file`), container byte ranges (`from_file_range`, ideal for `.pak` asset archives), arbitrary `Read + Seek + Send` streams (`from_reader`), or compressed bytes (~a few KB of RAM), with seamless looping, resampling, panning, and fading.
   - Fire-and-forget SFX (`engine.play(&sfx)`) and handle-controlled music (`PlayOptions`: volume, pitch/speed, equal-power stereo pan, seamless looping & `loop_region`, click-free fade-in/fade-out, pause/resume).
   - **Multi-bus mixing** (`BusId::Master`, `BusId::Music`, `BusId::Sfx`, `BusId::Voice`, `BusId::Custom(u8)`) with per-bus volume, mute, pause, and stop.
   - **Automatic linear resampling** (play 22.05 / 44.1 / 48 kHz assets seamlessly at any pitch) and a transparent master soft-clipping limiter.

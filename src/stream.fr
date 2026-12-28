@@ -13,12 +13,25 @@ use crate::{
 };
 
 // ---------------------------------------------------------------------------
-// Unified seekable byte source (OS file or compressed in-memory Vec<u8>)
+// Unified seekable byte source (OS file, file slice, custom reader, or bytes)
 // ---------------------------------------------------------------------------
+
+trait StreamSource: Read + Seek + Send {}
+impl<T: Read + Seek + Send> StreamSource for T {}
 
 enum ByteSource {
     File(File),
-    Memory { data: Vec<u8>, pos: usize },
+    FileRange {
+        file: File,
+        base: u64,
+        len: u64,
+        pos: u64,
+    },
+    Reader(Box<dyn StreamSource>),
+    Memory {
+        data: Vec<u8>,
+        pos: usize,
+    },
 }
 
 impl ByteSource {
@@ -28,6 +41,47 @@ impl ByteSource {
         Ok(ByteSource::File(file))
     }
 
+    fn from_file_range(path: &Path, offset: u64, len: u64) -> AudioResult<ByteSource> {
+        let mut file =
+            File::open(path).map_err(|e| AudioError::Io(format!("{}: {}", path.display(), e)))?;
+        let file_len = file
+            .seek(SeekFrom::End(0))
+            .map_err(|e| AudioError::Io(format!("{}: {}", path.display(), e)))?;
+        let end = offset.checked_add(len).ok_or_else(|| {
+            AudioError::Io(
+                format!(
+                "{}: file range overflow (offset={}, len={})",
+                path.display(),
+                offset,
+                len
+            ),
+            )
+        })?;
+        if end > file_len {
+            return Err(AudioError::Io(
+                format!(
+                "{}: file range {}..{} exceeds file size {}",
+                path.display(),
+                offset,
+                end,
+                file_len
+            ),
+            ));
+        }
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| AudioError::Io(format!("{}: {}", path.display(), e)))?;
+        Ok(ByteSource::FileRange {
+            file,
+            base: offset,
+            len,
+            pos: 0,
+        })
+    }
+
+    fn from_reader<R: Read + Seek + Send + 'static>(reader: R) -> ByteSource {
+        ByteSource::Reader(Box::new(reader))
+    }
+
     fn from_bytes(data: Vec<u8>) -> ByteSource {
         ByteSource::Memory { data, pos: 0 }
     }
@@ -35,6 +89,25 @@ impl ByteSource {
     fn read_some(&mut self, buf: &mut [u8]) -> AudioResult<usize> {
         match self {
             ByteSource::File(f) => f
+                .read(buf)
+                .map_err(|e| AudioError::Io(format!("stream read failed: {}", e))),
+            ByteSource::FileRange {
+                file,
+                base: _,
+                len,
+                pos,
+            } => {
+                if *pos >= *len || buf.is_empty() {
+                    return Ok(0);
+                }
+                let avail = ((*len - *pos) as usize).min(buf.len());
+                let n = file
+                    .read(&mut buf[..avail])
+                    .map_err(|e| AudioError::Io(format!("stream read failed: {}", e)))?;
+                *pos += n as u64;
+                Ok(n)
+            }
+            ByteSource::Reader(r) => r
                 .read(buf)
                 .map_err(|e| AudioError::Io(format!("stream read failed: {}", e))),
             ByteSource::Memory { data, pos } => {
@@ -68,6 +141,23 @@ impl ByteSource {
                     .map_err(|e| AudioError::Io(format!("stream seek failed: {}", e)))?;
                 Ok(())
             }
+            ByteSource::FileRange {
+                file,
+                base,
+                len,
+                pos,
+            } => {
+                let clamped = offset.min(*len);
+                file.seek(SeekFrom::Start(*base + clamped))
+                    .map_err(|e| AudioError::Io(format!("stream seek failed: {}", e)))?;
+                *pos = clamped;
+                Ok(())
+            }
+            ByteSource::Reader(r) => {
+                r.seek(SeekFrom::Start(offset))
+                    .map_err(|e| AudioError::Io(format!("stream seek failed: {}", e)))?;
+                Ok(())
+            }
             ByteSource::Memory { data, pos } => {
                 *pos = (offset as usize).min(data.len());
                 Ok(())
@@ -80,6 +170,10 @@ impl ByteSource {
         match self {
             ByteSource::File(f) => f
                 .stream_position()
+                .map_err(|e| AudioError::Io(format!("stream position failed: {}", e))),
+            ByteSource::FileRange { pos, .. } => Ok(*pos),
+            ByteSource::Reader(r) => r
+                .seek(SeekFrom::Current(0))
                 .map_err(|e| AudioError::Io(format!("stream position failed: {}", e))),
             ByteSource::Memory { pos, .. } => Ok(*pos as u64),
         }
@@ -845,6 +939,47 @@ impl SoundStream {
         SoundStream::open_auto(&mut src)
     }
 
+    /// Opens a byte range `[offset, offset + len)` within a larger file on disk (such as a game
+    /// `.pak` archive) and auto-detects WAV, QOA, or FLAC for zero-copy streaming playback.
+    ///
+    /// All reads and seeks are strictly clamped to `[offset, offset + len)`, so adjacent entries
+    /// in the container file are never read.
+    ///
+    /// # Example
+    /// ```fero,no_run
+    /// use audio::SoundStream;
+    ///
+    /// // Stream an uncompressed QOA entry stored at bytes 4096..2_048_000 inside `base.pak`.
+    /// let stream = SoundStream::from_file_range("mods/base.pak", 4096, 2_043_904).unwrap();
+    /// ```
+    pub fn from_file_range<P: AsRef<Path>>(
+        path: P,
+        offset: u64,
+        len: u64,
+    ) -> AudioResult<SoundStream> {
+        let mut src = ByteSource::from_file_range(path.as_ref(), offset, len)?;
+        SoundStream::open_auto(&mut src)
+    }
+
+    /// Creates a streaming decoder over any seekable byte stream (`Read + Seek + Send + 'static`),
+    /// auto-detecting WAV, QOA, or FLAC without loading the entire track into RAM.
+    ///
+    /// Ideal for custom asset pack readers, virtual filesystems, or decrypting wrappers.
+    ///
+    /// # Example
+    /// ```fero,no_run
+    /// use std::io::Cursor;
+    ///
+    /// use audio::SoundStream;
+    ///
+    /// let raw_bytes: Vec<u8> = std::fs::read("assets/theme.qoa").unwrap();
+    /// let stream = SoundStream::from_reader(Cursor::new(raw_bytes)).unwrap();
+    /// ```
+    pub fn from_reader<R: Read + Seek + Send + 'static>(reader: R) -> AudioResult<SoundStream> {
+        let mut src = ByteSource::from_reader(reader);
+        SoundStream::open_auto(&mut src)
+    }
+
     /// Creates a streaming decoder over owned compressed audio bytes (WAV, QOA, or FLAC)
     /// without expanding the entire track to `f32`.
     pub fn from_bytes(bytes: Vec<u8>) -> AudioResult<SoundStream> {
@@ -856,6 +991,28 @@ impl SoundStream {
     #[cfg(feature = "wav")]
     pub fn from_wav_file<P: AsRef<Path>>(path: P) -> AudioResult<SoundStream> {
         let src = ByteSource::from_path(path.as_ref())?;
+        Ok(SoundStream {
+            inner: Box::new(WavStreamInner::open(src)?),
+        })
+    }
+
+    /// Opens a RIFF/WAVE byte range `[offset, offset + len)` within a container file on disk.
+    #[cfg(feature = "wav")]
+    pub fn from_wav_file_range<P: AsRef<Path>>(
+        path: P,
+        offset: u64,
+        len: u64,
+    ) -> AudioResult<SoundStream> {
+        let src = ByteSource::from_file_range(path.as_ref(), offset, len)?;
+        Ok(SoundStream {
+            inner: Box::new(WavStreamInner::open(src)?),
+        })
+    }
+
+    /// Creates a chunked WAV stream from any seekable reader.
+    #[cfg(feature = "wav")]
+    pub fn from_wav_reader<R: Read + Seek + Send + 'static>(reader: R) -> AudioResult<SoundStream> {
+        let src = ByteSource::from_reader(reader);
         Ok(SoundStream {
             inner: Box::new(WavStreamInner::open(src)?),
         })
@@ -879,6 +1036,28 @@ impl SoundStream {
         })
     }
 
+    /// Opens a QOA byte range `[offset, offset + len)` within a container file on disk.
+    #[cfg(feature = "qoa")]
+    pub fn from_qoa_file_range<P: AsRef<Path>>(
+        path: P,
+        offset: u64,
+        len: u64,
+    ) -> AudioResult<SoundStream> {
+        let src = ByteSource::from_file_range(path.as_ref(), offset, len)?;
+        Ok(SoundStream {
+            inner: Box::new(QoaStreamInner::open(src)?),
+        })
+    }
+
+    /// Creates a frame-by-frame QOA stream from any seekable reader.
+    #[cfg(feature = "qoa")]
+    pub fn from_qoa_reader<R: Read + Seek + Send + 'static>(reader: R) -> AudioResult<SoundStream> {
+        let src = ByteSource::from_reader(reader);
+        Ok(SoundStream {
+            inner: Box::new(QoaStreamInner::open(src)?),
+        })
+    }
+
     /// Creates a frame-by-frame QOA stream from owned QOA bytes.
     #[cfg(feature = "qoa")]
     pub fn from_qoa_bytes(bytes: Vec<u8>) -> AudioResult<SoundStream> {
@@ -892,6 +1071,30 @@ impl SoundStream {
     #[cfg(feature = "flac")]
     pub fn from_flac_file<P: AsRef<Path>>(path: P) -> AudioResult<SoundStream> {
         let src = ByteSource::from_path(path.as_ref())?;
+        Ok(SoundStream {
+            inner: Box::new(FlacStreamInner::open(src)?),
+        })
+    }
+
+    /// Opens a lossless FLAC byte range `[offset, offset + len)` within a container file on disk.
+    #[cfg(feature = "flac")]
+    pub fn from_flac_file_range<P: AsRef<Path>>(
+        path: P,
+        offset: u64,
+        len: u64,
+    ) -> AudioResult<SoundStream> {
+        let src = ByteSource::from_file_range(path.as_ref(), offset, len)?;
+        Ok(SoundStream {
+            inner: Box::new(FlacStreamInner::open(src)?),
+        })
+    }
+
+    /// Creates a frame-by-frame FLAC stream from any seekable reader.
+    #[cfg(feature = "flac")]
+    pub fn from_flac_reader<R: Read + Seek + Send + 'static>(
+        reader: R,
+    ) -> AudioResult<SoundStream> {
+        let src = ByteSource::from_reader(reader);
         Ok(SoundStream {
             inner: Box::new(FlacStreamInner::open(src)?),
         })

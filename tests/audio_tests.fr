@@ -509,3 +509,90 @@ fn global_listener_emitter_tracking_and_voice_stealing() {
     assert_eq!(engine.state(sfx2), PlaybackState::Playing);
     assert_eq!(engine.state(sfx3), PlaybackState::Playing);
 }
+
+#[cfg(all(feature = "wav", feature = "qoa", feature = "flac"))]
+#[test]
+fn stream_from_file_range_and_custom_reader() {
+    use std::io::Cursor;
+
+    use audio::codec::{flac::encode_flac_pcm16, qoa::encode_qoa, wav::encode_wav_pcm16};
+
+    let mut samples = Vec::with_capacity(6000 * 2);
+    for i in 0..6000 {
+        let v = if i < 3000 { 0.2f32 } else { 0.65f32 };
+        samples.push(v);
+        samples.push(v);
+    }
+    let clip = SoundData::new(samples, 48_000, 2).unwrap();
+    let wav_bytes = encode_wav_pcm16(&clip);
+    let qoa_bytes = encode_qoa(&clip).unwrap();
+    let flac_bytes = encode_flac_pcm16(&clip).unwrap();
+
+    // Build a synthetic packed container file with garbage prefix/separators/suffix
+    let mut container = Vec::new();
+    container.extend_from_slice(b"FAKEPAK_HEADER_PADDING_0123456789");
+    let wav_off = container.len() as u64;
+    container.extend_from_slice(&wav_bytes);
+    container.extend_from_slice(b"SEP1");
+    let qoa_off = container.len() as u64;
+    container.extend_from_slice(&qoa_bytes);
+    container.extend_from_slice(b"SEP2");
+    let flac_off = container.len() as u64;
+    container.extend_from_slice(&flac_bytes);
+    container.extend_from_slice(b"TRAILING_GARBAGE_NEVER_READ");
+
+    let tmp = std::env::temp_dir().join("fero_audio_file_range_test.pak");
+    std::fs::write(&tmp, &container).unwrap();
+
+    let mut probe = vec![0.0f32; 32];
+
+    // 1. WAV via file range (read + seek + rewind + EOF boundary clamping)
+    let mut ws = SoundStream::from_file_range(&tmp, wav_off, wav_bytes.len() as u64).unwrap();
+    assert_eq!(ws.sample_rate(), 48_000);
+    assert_eq!(ws.channels(), 2);
+    assert_eq!(ws.read_frames(&mut probe), 16);
+    assert!((probe[0] - 0.2).abs() < 0.02);
+    ws.seek_frame(3500).unwrap();
+    assert_eq!(ws.read_frames(&mut probe), 16);
+    assert!((probe[0] - 0.65).abs() < 0.02);
+    ws.rewind().unwrap();
+    assert_eq!(ws.read_frames(&mut probe), 16);
+    assert!((probe[0] - 0.2).abs() < 0.02);
+
+    // 2. QOA via file range (multi-frame seek + read without leaking into SEP2)
+    let mut qs = SoundStream::from_file_range(&tmp, qoa_off, qoa_bytes.len() as u64).unwrap();
+    assert_eq!(qs.sample_rate(), 48_000);
+    assert_eq!(qs.channels(), 2);
+    qs.seek_frame(5200).unwrap();
+    assert_eq!(qs.read_frames(&mut probe), 16);
+    assert!(probe[0] > 0.5);
+
+    // 3. FLAC via file range
+    let mut fs = SoundStream::from_file_range(&tmp, flac_off, flac_bytes.len() as u64).unwrap();
+    assert_eq!(fs.sample_rate(), 48_000);
+    assert_eq!(fs.channels(), 2);
+    fs.seek_frame(3500).unwrap();
+    assert_eq!(fs.read_frames(&mut probe), 16);
+    assert!((probe[0] - 0.65).abs() < 0.02);
+
+    // 4. Out-of-bounds range must fail cleanly
+    assert!(SoundStream::from_file_range(&tmp, flac_off, (container.len() as u64) + 16).is_err());
+
+    // 5. Custom Read + Seek + Send reader (`Cursor<Vec<u8>>`) for all 3 codecs
+    let mut r_wav = SoundStream::from_reader(Cursor::new(wav_bytes)).unwrap();
+    r_wav.seek_frame(3500).unwrap();
+    assert_eq!(r_wav.read_frames(&mut probe), 16);
+    assert!((probe[0] - 0.65).abs() < 0.02);
+
+    let mut r_qoa = SoundStream::from_reader(Cursor::new(qoa_bytes)).unwrap();
+    r_qoa.seek_frame(5200).unwrap();
+    assert_eq!(r_qoa.read_frames(&mut probe), 16);
+    assert!(probe[0] > 0.5);
+
+    let mut r_flac = SoundStream::from_reader(Cursor::new(flac_bytes)).unwrap();
+    r_flac.seek_frame(3500).unwrap();
+    assert_eq!(r_flac.read_frames(&mut probe), 16);
+    assert!((probe[0] - 0.65).abs() < 0.02);
+
+    let _ = std::fs::remove_file(&tmp);
+}
