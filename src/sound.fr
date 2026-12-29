@@ -4,6 +4,51 @@ use std::{path::Path, sync::Arc};
 
 use crate::error::{AudioError, AudioResult};
 
+/// The highest sample rate of a clip or stream, in Hz.
+///
+/// The work of the audio callback grows with the rate of the sound, so a file must not be able to
+/// ask for any rate.
+pub const MAX_SAMPLE_RATE: u32 = 768_000;
+
+pub(crate) fn check_sample_rate(sample_rate: u32) -> AudioResult<()> {
+    if sample_rate > MAX_SAMPLE_RATE {
+        return Err(AudioError::Unsupported(
+            format!(
+            "sample rate {} is above {}",
+            sample_rate, MAX_SAMPLE_RATE
+        ),
+        ));
+    }
+    Ok(())
+}
+
+/// Mixes a frame of any number of channels down to stereo.
+///
+/// From three to eight channels the order is that of WAV and FLAC files. The centre and the
+/// surround channels are added at -3 dB, the bass effects channel (LFE) is left out.
+#[inline]
+pub(crate) fn frame_to_stereo(f: &[f32]) -> (f32, f32) {
+    const H: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    match f.len() {
+        0 => (0.0, 0.0),
+        1 => (f[0], f[0]),
+        2 => (f[0], f[1]),
+        3 => (f[0] + H * f[2], f[1] + H * f[2]),
+        4 => (f[0] + H * f[2], f[1] + H * f[3]),
+        5 => (f[0] + H * (f[2] + f[3]), f[1] + H * (f[2] + f[4])),
+        6 => (f[0] + H * (f[2] + f[4]), f[1] + H * (f[2] + f[5])),
+        7 => {
+            let mid = f[2] + H * f[4];
+            (f[0] + H * (mid + f[5]), f[1] + H * (mid + f[6]))
+        }
+        8 => (
+            f[0] + H * (f[2] + f[4] + f[6]),
+            f[1] + H * (f[2] + f[5] + f[7]),
+        ),
+        _ => (f[0], f[1]),
+    }
+}
+
 /// Speaker channel layout of a [`SoundData`] clip.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ChannelLayout {
@@ -53,8 +98,17 @@ pub struct SoundData {
 impl SoundData {
     /// Creates a new [`SoundData`] from interleaved `f32` PCM samples.
     ///
-    /// Samples are expected to be normalized to `[-1.0, 1.0]`.
-    pub fn new(samples: Vec<f32>, sample_rate: u32, channels: u16) -> AudioResult<SoundData> {
+    /// Samples are expected to be normalized to `[-1.0, 1.0]`. NaN and infinite samples become
+    /// `0.0`.
+    ///
+    /// Clips with three to eight channels are played mixed down to stereo, in the channel order of
+    /// WAV files. Of clips with more channels the first two are played.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `sample_rate` or `channels` is 0, if the rate is above [`MAX_SAMPLE_RATE`], or if
+    /// the last frame is not complete.
+    pub fn new(mut samples: Vec<f32>, sample_rate: u32, channels: u16) -> AudioResult<SoundData> {
         if sample_rate == 0 {
             return Err(AudioError::InvalidParameter(
                 "sample_rate must be non-zero".to_string(),
@@ -74,6 +128,12 @@ impl SoundData {
                 channels
             ),
             ));
+        }
+        check_sample_rate(sample_rate)?;
+        for s in samples.iter_mut() {
+            if !s.is_finite() {
+                *s = 0.0;
+            }
         }
         Ok(SoundData {
             samples: Arc::new(samples),
@@ -237,12 +297,14 @@ impl SoundData {
 
     /// Samples a stereo `(left, right)` frame at fractional frame index `pos` using
     /// 4-point cubic Hermite (Catmull-Rom) interpolation for low-aliasing resampling
-    /// and pitch shifting.
+    /// and pitch shifting. `looped` says that the voice came here by the loop, so what is before
+    /// `loop_start` is the end of the loop.
     #[inline]
     pub(crate) fn sample_stereo_cubic(
         &self,
         pos: f64,
         looping: bool,
+        looped: bool,
         loop_start: usize,
         loop_end: usize,
     ) -> (f32, f32) {
@@ -263,6 +325,9 @@ impl SoundData {
         let (i0, i2, i3) = if looping && loop_end > loop_start && loop_end <= frames {
             let len = loop_end - loop_start;
             let wrap = |idx: isize| -> usize {
+                if idx < loop_end as isize && (idx >= loop_start as isize || !looped) {
+                    return idx.max(0) as usize;
+                }
                 let rel = (idx - loop_start as isize).rem_euclid(len as isize) as usize;
                 loop_start + rel
             };
@@ -288,12 +353,7 @@ impl SoundData {
     #[inline]
     fn frame_stereo(&self, frame: usize, ch: usize) -> (f32, f32) {
         let base = frame * ch;
-        if ch == 1 {
-            let s = self.samples[base];
-            (s, s)
-        } else {
-            (self.samples[base], self.samples[base + 1])
-        }
+        frame_to_stereo(&self.samples[base..base + ch])
     }
 }
 

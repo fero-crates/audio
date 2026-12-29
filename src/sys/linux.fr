@@ -159,13 +159,10 @@ fn try_open_pulse(
             let byte_len = buf.len() * 4;
             let mut w_err = 0i32;
             while !stop_flag.load(Ordering::Acquire) {
-                if let Ok(mut guard) = mixer.lock() {
-                    guard.render(&mut buf);
-                } else {
-                    for x in buf.iter_mut() {
-                        *x = 0.0;
-                    }
-                }
+                mixer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .render(&mut buf);
                 if write_fn(s, buf.as_ptr() as *const u8, byte_len, &mut w_err) < 0 {
                     break;
                 }
@@ -250,17 +247,22 @@ fn try_open_alsa(
             let h = pcm_addr as *mut u8;
             let mut buf = vec![0.0f32; frames * 2];
             while !stop_flag.load(Ordering::Acquire) {
-                if let Ok(mut guard) = mixer.lock() {
-                    guard.render(&mut buf);
-                } else {
-                    for x in buf.iter_mut() {
-                        *x = 0.0;
-                    }
-                }
-                let mut written = writei_fn(h, buf.as_ptr() as *const u8, frames);
-                if written < 0 {
-                    written = recover_fn(h, written as i32, 1) as isize;
-                    if written < 0 {
+                mixer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .render(&mut buf);
+                // ALSA may take a part of the frames only.
+                let mut done = 0usize;
+                while done < frames && !stop_flag.load(Ordering::Acquire) {
+                    let rest = &buf[done * 2..];
+                    let written = writei_fn(h, rest.as_ptr() as *const u8, frames - done);
+                    if written >= 0 {
+                        done += written as usize;
+                    } else if recover_fn(h, written as i32, 1) < 0 {
+                        let _ = close_fn(h);
+                        return;
+                    } else {
+                        // After an underrun the next block is as good as this one.
                         break;
                     }
                 }

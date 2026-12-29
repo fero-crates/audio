@@ -76,13 +76,10 @@ extern "C" fn audio_queue_callback(user_data: *mut u8, queue: *mut u8, buf: *mut
             return;
         }
         let samples = std::slice::from_raw_parts_mut((*buf).m_audio_data as *mut f32, sample_count);
-        if let Ok(mut guard) = ctx.mixer.lock() {
-            guard.render(samples);
-        } else {
-            for s in samples.iter_mut() {
-                *s = 0.0;
-            }
-        }
+        ctx.mixer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .render(samples);
         (*buf).m_audio_data_byte_size = byte_len;
         let _ = (ctx.enqueue_fn)(queue, buf, 0, ptr::null());
     }
@@ -94,6 +91,10 @@ pub(crate) struct MacOsOutput {
     stop_fn: FnAqStop,
     dispose_fn: FnAqDispose,
 }
+
+// Audio queues may be used from any thread, and the pointers are used in `drop` only.
+unsafe impl Send for MacOsOutput {}
+unsafe impl Sync for MacOsOutput {}
 
 impl MacOsOutput {
     pub(crate) fn open(

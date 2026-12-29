@@ -165,6 +165,17 @@ impl ByteSource {
         }
     }
 
+    /// The number of bytes there are, if the source can tell. Leaves the position at the end.
+    #[cfg(feature = "wav")]
+    fn size(&mut self) -> Option<u64> {
+        match self {
+            ByteSource::File(f) => f.seek(SeekFrom::End(0)).ok(),
+            ByteSource::FileRange { len, .. } => Some(*len),
+            ByteSource::Reader(r) => r.seek(SeekFrom::End(0)).ok(),
+            ByteSource::Memory { data, .. } => Some(data.len() as u64),
+        }
+    }
+
     #[cfg(any(feature = "wav", feature = "qoa", feature = "flac"))]
     fn position(&mut self) -> AudioResult<u64> {
         match self {
@@ -275,6 +286,11 @@ impl WavStreamInner {
                 "WAV stream has zero channels or sample rate".to_string(),
             ));
         }
+        crate::sound::check_sample_rate(sample_rate)?;
+        // The file can be shorter than its header says.
+        let data_len = src.size().map_or(data_len, |size| {
+            data_len.min(size.saturating_sub(data_start))
+        });
         let bytes_per_sample = match (format_tag, bits_per_sample) {
             (1, 8) => 1usize,
             (1, 16) => 2,
@@ -377,12 +393,13 @@ impl WavStreamInner {
             }
             (3, 32) => {
                 for i in 0..sample_count {
-                    out[i] = f32::from_le_bytes([
+                    let v = f32::from_le_bytes([
                         self.raw_buf[i * 4],
                         self.raw_buf[i * 4 + 1],
                         self.raw_buf[i * 4 + 2],
                         self.raw_buf[i * 4 + 3],
                     ]);
+                    out[i] = if v.is_finite() { v } else { 0.0 };
                 }
             }
             _ => return 0,
@@ -434,6 +451,7 @@ impl QoaStreamInner {
                 "invalid QOA channels or sample rate".to_string(),
             ));
         }
+        crate::sound::check_sample_rate(sample_rate)?;
         src.seek_to(8)?;
 
         Ok(QoaStreamInner {
@@ -454,6 +472,7 @@ impl QoaStreamInner {
         self.frames_decoded = 0;
         self.pcm_buf.clear();
         self.pcm_pos = 0;
+        self.jump_near(goal)?;
 
         // Skip whole QOA frames by reading only their 8-byte headers (zero decoding)
         while self.frames_decoded < goal {
@@ -483,6 +502,30 @@ impl QoaStreamInner {
             }
         }
         Ok(())
+    }
+
+    /// All frames but the last have one size, so the place of the wanted one can be worked out.
+    /// Stays at the first frame if there is no such frame at that place.
+    fn jump_near(&mut self, goal: u64) -> AudioResult<()> {
+        let mut first = [0u8; 8];
+        if self.src.read_exact_or_eof(&mut first)? == 8 {
+            let fh = u64::from_be_bytes(first);
+            let samples = (fh >> 16) & 0xFFFF;
+            let size = fh & 0xFFFF;
+            if samples > 0 && size >= 8 && goal >= samples {
+                let count = goal / samples;
+                let place = 8 + count * size;
+                self.src.seek_to(place)?;
+                let mut there = [0u8; 8];
+                if self.src.read_exact_or_eof(&mut there)? == 8
+                    && u64::from_be_bytes(there) >> 32 == fh >> 32
+                {
+                    self.frames_decoded = count * samples;
+                    return self.src.seek_to(place);
+                }
+            }
+        }
+        self.src.seek_to(8)
     }
 
     fn refill_frame(&mut self) -> bool {
@@ -560,6 +603,10 @@ impl QoaStreamInner {
 // FLAC Streaming Decoder (rolling cursor buffer, total_samples aware)
 // ---------------------------------------------------------------------------
 
+/// Samples between two frames whose place is kept.
+#[cfg(feature = "flac")]
+const SEEK_POINT_DISTANCE: u64 = 8_192;
+
 #[cfg(feature = "flac")]
 struct FlacStreamInner {
     src: ByteSource,
@@ -569,8 +616,17 @@ struct FlacStreamInner {
     total_frames: Option<u64>,
     frames_decoded: u64,
     first_frame_offset: u64,
+    /// Block size of streams whose blocks all have one size.
+    block_size: u64,
+    /// The largest frame, in bytes.
+    max_frame_len: usize,
+    /// Known frames, as (first sample, place in the file), in order. From the seek table and from
+    /// what was played, so that a loop does not decode everything before its start again.
+    seek_points: Vec<(u64, u64)>,
     in_buf: Vec<u8>,
     in_pos: usize,
+    /// Place of the start of `in_buf` in the file.
+    in_base: u64,
     eof: bool,
     ch_bufs: Vec<Vec<i32>>,
     pcm_buf: Vec<f32>,
@@ -592,6 +648,9 @@ impl FlacStreamInner {
         let mut stream_ch = 0u16;
         let mut stream_bps = 0u32;
         let mut total_samples = 0u64;
+        let mut block_size = 0u64;
+        let mut max_frame_len = 0usize;
+        let mut table: Vec<u8> = Vec::new();
         let mut found_si = false;
 
         loop {
@@ -630,7 +689,13 @@ impl FlacStreamInner {
                     | ((si[15] as u64) << 16)
                     | ((si[16] as u64) << 8)
                     | (si[17] as u64);
+                block_size = u16::from_be_bytes([si[2], si[3]]) as u64;
+                max_frame_len = ((si[7] as usize) << 16) | ((si[8] as usize) << 8) | si[9] as usize;
                 found_si = true;
+            } else if bty == 3 && table.is_empty() {
+                table.resize(blen, 0);
+                let got = src.read_exact_or_eof(&mut table)?;
+                table.truncate(got);
             }
 
             src.seek_to(body_pos + (blen as u64))?;
@@ -644,8 +709,31 @@ impl FlacStreamInner {
                 "FLAC stream missing valid STREAMINFO".to_string(),
             ));
         }
+        crate::sound::check_sample_rate(stream_sr)?;
 
         let first_frame_offset = src.position()?;
+        let mut seek_points: Vec<(u64, u64)> = vec![(0, first_frame_offset)];
+        for p in table.chunks_exact(18) {
+            let mut sample = [0u8; 8];
+            let mut offset = [0u8; 8];
+            sample.copy_from_slice(&p[..8]);
+            offset.copy_from_slice(&p[8..16]);
+            let sample = u64::from_be_bytes(sample);
+            let place = u64::from_be_bytes(offset).checked_add(first_frame_offset);
+            // Unused entries have the largest number.
+            if let (Some(place), true) = (place, sample != u64::MAX) {
+                if seek_points
+                    .last()
+                    .is_some_and(|l| l.0 < sample && l.1 < place)
+                {
+                    seek_points.push((sample, place));
+                }
+            }
+        }
+        if max_frame_len == 0 {
+            // Not known: what a frame can have at most.
+            max_frame_len = 65_536 * (stream_ch as usize) * 5;
+        }
         let total_frames = if total_samples > 0 {
             Some(total_samples)
         } else {
@@ -660,8 +748,12 @@ impl FlacStreamInner {
             total_frames,
             frames_decoded: 0,
             first_frame_offset,
+            block_size,
+            max_frame_len,
+            seek_points,
             in_buf: Vec::with_capacity(32_768),
             in_pos: 0,
+            in_base: first_frame_offset,
             eof: false,
             ch_bufs: vec![Vec::new(); stream_ch as usize],
             pcm_buf: Vec::new(),
@@ -669,17 +761,37 @@ impl FlacStreamInner {
         })
     }
 
-    fn seek_frame(&mut self, target: u64) -> AudioResult<()> {
-        self.src.seek_to(self.first_frame_offset)?;
+    fn start_at(&mut self, sample: u64, place: u64) -> AudioResult<()> {
+        self.src.seek_to(place)?;
         self.in_buf.clear();
         self.in_pos = 0;
+        self.in_base = place;
         self.eof = false;
-        self.frames_decoded = 0;
+        self.frames_decoded = sample;
         self.pcm_buf.clear();
         self.pcm_pos = 0;
+        Ok(())
+    }
+
+    fn seek_frame(&mut self, target: u64) -> AudioResult<()> {
+        let after = self.seek_points.partition_point(|p| p.0 <= target);
+        let (sample, place) = self.seek_points[after.saturating_sub(1)];
+        self.start_at(sample, place)?;
+        if sample > 0 {
+            // A seek table can be wrong, for example after the file was edited.
+            self.pull_input(32);
+            let found = crate::codec::flac::frame_first_sample(
+                &self.in_buf[self.in_pos..],
+                self.block_size,
+            );
+            if found != Some(sample) {
+                self.seek_points.truncate(1);
+                self.start_at(0, self.first_frame_offset)?;
+            }
+        }
 
         let ch = self.channels as usize;
-        let mut skipped = 0u64;
+        let mut skipped = self.frames_decoded;
         while skipped < target {
             if !self.refill_frame() {
                 break;
@@ -705,6 +817,7 @@ impl FlacStreamInner {
         // Compact only when cursor has moved significantly, avoiding per-frame memmove
         if self.in_pos >= 8192 || (self.in_pos > 0 && avail == 0) {
             self.in_buf.drain(..self.in_pos);
+            self.in_base += self.in_pos as u64;
             self.in_pos = 0;
         }
         let mut tmp = [0u8; 8192];
@@ -750,6 +863,12 @@ impl FlacStreamInner {
                 &mut self.pcm_buf,
             ) {
                 Ok(consumed) if consumed > 0 => {
+                    let place = self.in_base + self.in_pos as u64;
+                    if self.seek_points.last().is_some_and(|l| {
+                        l.0 + SEEK_POINT_DISTANCE <= self.frames_decoded && l.1 < place
+                    }) {
+                        self.seek_points.push((self.frames_decoded, place));
+                    }
                     self.in_pos += consumed;
                     let ch = self.channels as usize;
                     let decoded_frames = (self.pcm_buf.len() / ch) as u64;
@@ -765,7 +884,7 @@ impl FlacStreamInner {
                 }
                 Ok(_) => return false,
                 Err(_) => {
-                    if self.eof || window >= 262_144 {
+                    if self.eof || window >= self.max_frame_len.max(262_144) {
                         self.in_buf.clear();
                         self.in_pos = 0;
                         return false;

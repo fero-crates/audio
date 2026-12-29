@@ -33,6 +33,8 @@ pub struct AudioConfig {
     /// Output mixing sample rate in Hz (default `48_000`).
     pub sample_rate: u32,
     /// Frames rendered per audio callback block (default `512`, ~10.6 ms at 48 kHz).
+    ///
+    /// The devices of macOS, Windows and Linux use at least 128 and at most 4096 frames.
     pub buffer_frames: u32,
     /// When `true`, skips opening an OS audio device and runs in offline headless mode.
     pub headless: bool,
@@ -61,6 +63,9 @@ impl AudioConfig {
 
 /// Thread-safe game audio engine managing real-time playback, multi-bus mixing,
 /// fading, spatial sound, and OS output lifecycle.
+///
+/// Browsers are silent until the user clicks or presses a key. An engine made before that starts
+/// to sound at the first click or key press in the page.
 pub struct AudioEngine {
     mixer: Arc<Mutex<Mixer>>,
     _output: Option<PlatformOutput>,

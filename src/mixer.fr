@@ -162,6 +162,9 @@ impl SpatialParams {
         let dy = self.emitter_pos[1] - self.listener_pos[1];
         let dz = self.emitter_pos[2] - self.listener_pos[2];
         let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !dist.is_finite() {
+            return (0.0, 0.0);
+        }
 
         let ref_d = self.ref_distance.max(0.001);
         let max_d = self.max_distance.max(ref_d + 0.001);
@@ -186,7 +189,7 @@ impl SpatialParams {
                 0.0
             } else {
                 let dot = (dx * rx + dy * ry + dz * rz) / (dist * rlen);
-                dot.clamp(-1.0, 1.0)
+                clean_pan(dot)
             }
         };
 
@@ -267,13 +270,13 @@ impl PlayOptions {
 
     /// Sets the pitch / speed multiplier (clamped to `[0.05, 8.0]`).
     pub fn with_pitch(mut self, pitch: f32) -> PlayOptions {
-        self.pitch = pitch.clamp(0.05, 8.0);
+        self.pitch = clean_pitch(pitch);
         self
     }
 
     /// Sets stereo pan (`-1.0` = left, `0.0` = center, `1.0` = right).
     pub fn with_pan(mut self, pan: f32) -> PlayOptions {
-        self.pan = pan.clamp(-1.0, 1.0);
+        self.pan = clean_pan(pan);
         self
     }
 
@@ -325,6 +328,36 @@ impl PlayOptions {
     /// Convenience helper for binding a 2D emitter at `position` with `max_distance`.
     pub fn with_emitter_2d(self, position: [f32; 2], max_distance: f32) -> PlayOptions {
         self.with_emitter(EmitterParams::from_2d(position, max_distance))
+    }
+}
+
+fn clean_pitch(pitch: f32) -> f32 {
+    if pitch.is_nan() {
+        1.0
+    } else {
+        pitch.clamp(0.05, 8.0)
+    }
+}
+
+fn clean_pan(pan: f32) -> f32 {
+    if pan.is_nan() {
+        0.0
+    } else {
+        pan.clamp(-1.0, 1.0)
+    }
+}
+
+fn clean_volume(volume: f32) -> f32 {
+    // `max` also turns NaN into 0.
+    volume.max(0.0).min(f32::MAX)
+}
+
+/// The length of a fade in output frames, 0 for a change at once.
+fn fade_frames(secs: f32, out_rate: u32) -> u64 {
+    if secs > 0.0005 {
+        ((secs.min(1e9) as f64) * (out_rate as f64)).max(1.0) as u64
+    } else {
+        0
     }
 }
 
@@ -453,12 +486,9 @@ impl StreamCursor {
         let base = self.chunk_pos * self.channels;
         self.chunk_pos += 1;
         self.frames_pulled += 1;
-        if self.channels == 1 {
-            let s = self.chunk[base];
-            Some((s, s))
-        } else {
-            Some((self.chunk[base], self.chunk[base + 1]))
-        }
+        Some(crate::sound::frame_to_stereo(
+            &self.chunk[base..base + self.channels],
+        ))
     }
 
     #[inline]
@@ -512,6 +542,8 @@ enum VoiceSource {
         pos_frames: f64,
         loop_start: f64,
         loop_end: f64,
+        /// Whether the loop was gone through at least once.
+        looped: bool,
     },
     Streamed(Box<StreamCursor>),
 }
@@ -523,6 +555,8 @@ struct Voice {
     volume: f32,
     target_volume: f32,
     volume_step: f32,
+    /// Output frames until the volume is `target_volume`.
+    fade_left: u64,
     stop_on_fade_end: bool,
     pitch: f32,
     pan: f32,
@@ -546,7 +580,7 @@ impl Voice {
             let (g, p) = sp.compute_gain_and_pan();
             (g, p, None)
         } else {
-            (1.0, opts.pan.clamp(-1.0, 1.0), None)
+            (1.0, clean_pan(opts.pan), None)
         }
     }
 
@@ -562,8 +596,8 @@ impl Voice {
         let clip_rate = sound.sample_rate() as f64;
         let (loop_start, loop_end) = match opts.loop_region {
             Some((s, e)) => {
-                let sf = (s * clip_rate).clamp(0.0, total_frames);
-                let ef = (e * clip_rate).clamp(sf, total_frames);
+                let sf = (s.max(0.0) * clip_rate).min(total_frames);
+                let ef = (e.max(0.0) * clip_rate).min(total_frames);
                 if ef > sf + 1.0 {
                     (sf, ef)
                 } else {
@@ -575,10 +609,10 @@ impl Voice {
 
         let (spatial_gain, pan, emitter) =
             Voice::resolve_spatial(opts, listener_pos, listener_right);
-        let target = opts.volume.max(0.0);
-        let (start_vol, step) = if opts.fade_in_secs > 0.0005 {
-            let frames = (opts.fade_in_secs * (out_rate as f32)).max(1.0);
-            (0.0, target / frames)
+        let target = clean_volume(opts.volume);
+        let fade_left = fade_frames(opts.fade_in_secs, out_rate);
+        let (start_vol, step) = if fade_left > 0 {
+            (0.0, target / (fade_left as f32))
         } else {
             (target, 0.0)
         };
@@ -590,13 +624,15 @@ impl Voice {
                 pos_frames: 0.0,
                 loop_start,
                 loop_end,
+                looped: false,
             },
             bus: opts.bus,
             volume: start_vol,
             target_volume: target,
             volume_step: step,
+            fade_left,
             stop_on_fade_end: false,
-            pitch: opts.pitch.clamp(0.05, 8.0),
+            pitch: clean_pitch(opts.pitch),
             pan,
             spatial_gain,
             emitter,
@@ -616,10 +652,10 @@ impl Voice {
     ) -> Voice {
         let (spatial_gain, pan, emitter) =
             Voice::resolve_spatial(opts, listener_pos, listener_right);
-        let target = opts.volume.max(0.0);
-        let (start_vol, step) = if opts.fade_in_secs > 0.0005 {
-            let frames = (opts.fade_in_secs * (out_rate as f32)).max(1.0);
-            (0.0, target / frames)
+        let target = clean_volume(opts.volume);
+        let fade_left = fade_frames(opts.fade_in_secs, out_rate);
+        let (start_vol, step) = if fade_left > 0 {
+            (0.0, target / (fade_left as f32))
         } else {
             (target, 0.0)
         };
@@ -632,8 +668,9 @@ impl Voice {
             volume: start_vol,
             target_volume: target,
             volume_step: step,
+            fade_left,
             stop_on_fade_end: false,
-            pitch: opts.pitch.clamp(0.05, 8.0),
+            pitch: clean_pitch(opts.pitch),
             pan,
             spatial_gain,
             emitter,
@@ -659,9 +696,11 @@ impl Voice {
                 pos_frames,
                 loop_start,
                 loop_end,
+                looped,
             } => sound.sample_stereo_cubic(
                 pos_frames,
                 self.looping,
+                looped,
                 loop_start as usize,
                 loop_end as usize,
             ),
@@ -678,6 +717,7 @@ impl Voice {
                 ref mut pos_frames,
                 loop_start,
                 loop_end,
+                ref mut looped,
             } => {
                 *pos_frames += step;
                 let total_frames = sound.frame_count() as f64;
@@ -685,6 +725,7 @@ impl Voice {
                     let loop_len = loop_end - loop_start;
                     if loop_len > 0.0 && *pos_frames >= loop_end {
                         *pos_frames = loop_start + ((*pos_frames - loop_start) % loop_len);
+                        *looped = true;
                     }
                 } else if *pos_frames >= total_frames {
                     self.stopped = true;
@@ -700,18 +741,35 @@ impl Voice {
     }
 
     fn ramp_volume_to(&mut self, target: f32, duration_secs: f32, out_rate: u32, stop_after: bool) {
-        let tgt = target.max(0.0);
+        let tgt = clean_volume(target);
         self.target_volume = tgt;
         self.stop_on_fade_end = stop_after;
-        if duration_secs <= 0.0005 {
+        self.fade_left = fade_frames(duration_secs, out_rate);
+        if self.fade_left == 0 {
             self.volume = tgt;
             self.volume_step = 0.0;
             if stop_after {
                 self.stopped = true;
             }
         } else {
-            let frames = (duration_secs * (out_rate as f32)).max(1.0);
-            self.volume_step = (tgt - self.volume) / frames;
+            self.volume_step = (tgt - self.volume) / (self.fade_left as f32);
+        }
+    }
+
+    /// Goes `frames` further in a fade. Stops the voice at the end of a `fade_out`.
+    #[inline]
+    fn advance_fade(&mut self, frames: u64) {
+        self.fade_left = self.fade_left.saturating_sub(frames);
+        if self.fade_left > 0 {
+            // Counted from the end: adding up small steps would never get there.
+            self.volume =
+                (self.target_volume - self.volume_step * (self.fade_left as f32)).max(0.0);
+        } else {
+            self.volume = self.target_volume;
+            self.volume_step = 0.0;
+            if self.stop_on_fade_end {
+                self.stopped = true;
+            }
         }
     }
 }
@@ -954,14 +1012,14 @@ impl Mixer {
     /// Updates the pitch / playback rate ratio of voice `id`.
     pub fn set_pitch(&mut self, id: SoundId, pitch: f32) {
         if let Some(v) = self.find_voice_mut(id) {
-            v.pitch = pitch.clamp(0.05, 8.0);
+            v.pitch = clean_pitch(pitch);
         }
     }
 
     /// Updates the stereo pan (`-1.0..=1.0`) of voice `id`.
     pub fn set_pan(&mut self, id: SoundId, pan: f32) {
         if let Some(v) = self.find_voice_mut(id) {
-            v.pan = pan.clamp(-1.0, 1.0);
+            v.pan = clean_pan(pan);
             v.spatial_gain = 1.0;
             v.emitter = None;
         }
@@ -1012,7 +1070,7 @@ impl Mixer {
 
     /// Sets the linear volume multiplier for `bus`.
     pub fn set_bus_volume(&mut self, bus: BusId, volume: f32) {
-        self.buses[bus.slot()].volume = volume.max(0.0);
+        self.buses[bus.slot()].volume = clean_volume(volume);
     }
 
     /// Returns the linear volume multiplier for `bus`.
@@ -1115,21 +1173,11 @@ impl Mixer {
                 }
 
                 // Smooth per-sample volume ramp (click-free fade-in / fade-out / gain changes)
-                if v.volume_step != 0.0 {
-                    v.volume += v.volume_step;
-                    let reached = if v.volume_step > 0.0 {
-                        v.volume >= v.target_volume
-                    } else {
-                        v.volume <= v.target_volume
-                    };
-                    if reached {
-                        v.volume = v.target_volume;
-                        v.volume_step = 0.0;
-                        if v.stop_on_fade_end {
-                            v.stopped = true;
-                            any_stopped = true;
-                            break;
-                        }
+                if v.fade_left > 0 {
+                    v.advance_fade(1);
+                    if v.stopped {
+                        any_stopped = true;
+                        break;
                     }
                 }
 
@@ -1159,7 +1207,8 @@ impl Mixer {
             }
         } else {
             for s in out.iter_mut() {
-                *s = (*s * master_gain).clamp(-1.0, 1.0);
+                let x = *s * master_gain;
+                *s = if x.is_nan() { 0.0 } else { x.clamp(-1.0, 1.0) };
             }
         }
     }
@@ -1175,23 +1224,11 @@ impl Mixer {
             if v.paused {
                 continue;
             }
-            if v.volume_step != 0.0 {
-                let next_vol = v.volume + v.volume_step * (frames as f32);
-                let reached = if v.volume_step > 0.0 {
-                    next_vol >= v.target_volume
-                } else {
-                    next_vol <= v.target_volume
-                };
-                if reached {
-                    v.volume = v.target_volume;
-                    v.volume_step = 0.0;
-                    if v.stop_on_fade_end {
-                        v.stopped = true;
-                        any_stopped = true;
-                        continue;
-                    }
-                } else {
-                    v.volume = next_vol;
+            if v.fade_left > 0 {
+                v.advance_fade(frames as u64);
+                if v.stopped {
+                    any_stopped = true;
+                    continue;
                 }
             }
             let step_frames = ((v.source_sample_rate() as f64) / out_rate_f64) * (v.pitch as f64);
@@ -1221,6 +1258,10 @@ fn soft_clip(x: f32) -> f32 {
     let ax = x.abs();
     if ax <= 0.85 {
         x
+    } else if ax.is_nan() {
+        0.0
+    } else if ax.is_infinite() {
+        x.signum()
     } else {
         let excess = ax - 0.85;
         let shaped = 0.85 + 0.15 * (excess / (excess + 0.15));

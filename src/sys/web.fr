@@ -19,7 +19,11 @@ pub(crate) struct WebOutput {
     ctx: Value,
     node: Value,
     callback: Func,
+    wake: Func,
 }
+
+/// What the user does first in a page. Browsers let a page make sound only after that.
+const WAKE_EVENTS: [&str; 3] = ["pointerdown", "keydown", "touchend"];
 
 impl WebOutput {
     pub(crate) fn open(
@@ -112,11 +116,31 @@ impl WebOutput {
         let _ = node.call("connect", &[ctx.get("destination")]);
         let _ = ctx.call("resume", &[]);
 
+        let sleeping = ctx.clone();
+        let wake = Func::new(move |_this: Value, _args: Vec<Value>| -> Value {
+            if sleeping.get("state").string() == "suspended" {
+                let _ = sleeping.call("resume", &[]);
+            }
+            Value::undefined()
+        });
+        // There is no document in a worker.
+        let document = global.get("document");
+        if !document.is_undefined() && !document.is_null() {
+            for name in WAKE_EVENTS {
+                // `true`: also if the page stops the event.
+                let _ = document.call(
+                    "addEventListener",
+                    &[Value::from(name), Value::from(&wake), Value::from(true)],
+                );
+            }
+        }
+
         Ok((
             WebOutput {
                 ctx,
                 node,
                 callback,
+                wake,
             },
             AudioBackend::WebAudio,
         ))
@@ -128,6 +152,20 @@ impl Drop for WebOutput {
         self.node.set("onaudioprocess", Value::null());
         let _ = self.node.call("disconnect", &[]);
         self.callback.release();
+        let document = js::global().get("document");
+        if !document.is_undefined() && !document.is_null() {
+            for name in WAKE_EVENTS {
+                let _ = document.call(
+                    "removeEventListener",
+                    &[
+                        Value::from(name),
+                        Value::from(&self.wake),
+                        Value::from(true),
+                    ],
+                );
+            }
+        }
+        self.wake.release();
         let _ = self.ctx.call("close", &[]);
     }
 }

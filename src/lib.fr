@@ -50,7 +50,7 @@ pub mod synth;
 pub use engine::{AudioBackend, AudioConfig, AudioEngine};
 pub use error::{AudioError, AudioResult};
 pub use mixer::{BusId, EmitterParams, Mixer, PlayOptions, PlaybackState, SoundId, SpatialParams};
-pub use sound::{ChannelLayout, SoundData};
+pub use sound::{ChannelLayout, MAX_SAMPLE_RATE, SoundData};
 pub use stream::SoundStream;
 
 /// Curated imports for game and application audio playback.
