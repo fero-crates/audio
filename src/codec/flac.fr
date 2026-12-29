@@ -18,6 +18,13 @@ const SAMPLE_RATE_TABLE: [u32; 16] = [
     0, 0, 0,
 ];
 
+/// The most samples (all channels together) that [`decode_flac`] returns: 2 GiB of memory, or 100
+/// minutes of music. A few kilobytes of FLAC can stand for hours of silence.
+///
+/// Use [`decode_flac_with_limit`] for another limit, or [`crate::SoundStream`], which needs little
+/// memory for any length.
+pub const DEFAULT_MAX_SAMPLES: usize = 1 << 29;
+
 struct BitReader<'a> {
     data: &'a [u8],
     byte_pos: usize,
@@ -163,7 +170,17 @@ impl<'a> BitReader<'a> {
 /// assert_eq!(dec.channels(), 2);
 /// assert_eq!(dec.frame_count(), 3);
 /// ```
+///
+/// # Errors
+///
+/// Fails if the data is not valid, or if there are more than [`DEFAULT_MAX_SAMPLES`] samples.
 pub fn decode_flac(bytes: &[u8]) -> AudioResult<SoundData> {
+    decode_flac_with_limit(bytes, DEFAULT_MAX_SAMPLES)
+}
+
+/// Like [`decode_flac`], but fails if there are more than `max_samples` samples, all channels
+/// together.
+pub fn decode_flac_with_limit(bytes: &[u8], max_samples: usize) -> AudioResult<SoundData> {
     if bytes.len() < 42 || &bytes[0..4] != b"fLaC" {
         return Err(AudioError::InvalidFormat(
             "missing FLAC `fLaC` stream marker".to_string(),
@@ -232,8 +249,23 @@ pub fn decode_flac(bytes: &[u8]) -> AudioResult<SoundData> {
     let mut out_samples: Vec<f32> = Vec::new();
     let mut ch_bufs: Vec<Vec<i32>> = vec![Vec::new(); stream_ch as usize];
     let ch_usize = stream_ch as usize;
+    let too_long = || {
+        AudioError::Unsupported(
+            format!(
+            "FLAC stream has more than {} samples; use SoundStream",
+            max_samples
+        ),
+        )
+    };
+    if total_samples.saturating_mul(ch_usize as u64) > max_samples as u64 {
+        return Err(too_long());
+    }
 
     while frame_pos < bytes.len() {
+        // An ID3v1 tag at the end of the file.
+        if bytes[frame_pos..].starts_with(b"TAG") {
+            break;
+        }
         if total_samples > 0 && ((out_samples.len() / ch_usize) as u64) >= total_samples {
             break;
         }
@@ -248,6 +280,9 @@ pub fn decode_flac(bytes: &[u8]) -> AudioResult<SoundData> {
         if consumed == 0 {
             break;
         }
+        if out_samples.len() > max_samples {
+            return Err(too_long());
+        }
         frame_pos += consumed;
     }
 
@@ -259,6 +294,24 @@ pub fn decode_flac(bytes: &[u8]) -> AudioResult<SoundData> {
     }
 
     SoundData::new(out_samples, stream_sr, stream_ch)
+}
+
+/// The number of the first sample of the frame at the start of `buf`, or `None` if there is no
+/// frame. `block_size` is that of streams whose blocks all have one size.
+pub(crate) fn frame_first_sample(buf: &[u8], block_size: u64) -> Option<u64> {
+    let mut br = BitReader::new(buf, 0);
+    if br.read_u32(14).ok()? != 0x3FFE {
+        return None;
+    }
+    let _reserved = br.read_u32(1).ok()?;
+    let by_sample = br.read_u32(1).ok()? == 1;
+    let _sizes = br.read_u32(16).ok()?;
+    let number = br.read_utf8_u64().ok()?;
+    if by_sample {
+        Some(number)
+    } else {
+        number.checked_mul(block_size)
+    }
 }
 
 pub(crate) fn decode_flac_frame(
@@ -418,7 +471,12 @@ fn decode_subframe(br: &mut BitReader<'_>, out: &mut [i32], bps: u32) -> AudioRe
     } else {
         0
     };
-    let eff_bps = bps.saturating_sub(wasted);
+    if wasted >= bps {
+        return Err(AudioError::InvalidFormat(
+            "FLAC subframe has no bits left after its wasted bits".to_string(),
+        ));
+    }
+    let eff_bps = bps - wasted;
     let block_size = out.len();
 
     if ty == 0 {

@@ -64,7 +64,7 @@ pub fn decode_wav(bytes: &[u8]) -> AudioResult<SoundData> {
                 format_tag = read_u16_le(bytes, pos + 24);
             }
             found_fmt = true;
-        } else if chunk_id == b"data" {
+        } else if chunk_id == b"data" && data_range.is_none() {
             data_range = Some((pos, chunk_end));
         }
 

@@ -162,6 +162,10 @@ pub fn decode_qoa(bytes: &[u8]) -> AudioResult<SoundData> {
         ));
     }
 
+    // The header may promise more than the file has: each 8 bytes hold 20 samples of one channel.
+    let most = (bytes.len() / 8) * QOA_SLICE_LEN / channels;
+    let total_samples = total_samples.min(most);
+
     let mut out = vec![0.0f32; total_samples * channels];
     let mut pos = 8usize;
     let mut sample_cursor = 0usize;
@@ -239,6 +243,7 @@ pub fn decode_qoa(bytes: &[u8]) -> AudioResult<SoundData> {
         sample_cursor += f_samples;
     }
 
+    out.truncate(sample_cursor * channels);
     SoundData::new(out, sample_rate, channels as u16)
 }
 
