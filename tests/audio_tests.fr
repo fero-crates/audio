@@ -1,3 +1,4 @@
+#[cfg(all(feature = "qoa", feature = "flac"))]
 use std::io::{Cursor, Read, Seek};
 
 use audio::prelude::*;
@@ -678,6 +679,7 @@ fn channels_beyond_two_are_heard() {
     }
 }
 
+#[cfg(feature = "wav")]
 #[test]
 fn numbers_that_are_not_finite_do_not_reach_the_device() {
     let clip = SoundData::new(vec![f32::NAN, f32::INFINITY, 0.5, 0.5], 48_000, 1).unwrap();
@@ -709,6 +711,7 @@ fn numbers_that_are_not_finite_do_not_reach_the_device() {
     assert_eq!(out, [0.0, 0.0, 0.5, 0.0]);
 }
 
+#[cfg(all(feature = "wav", feature = "qoa", feature = "flac"))]
 #[test]
 fn files_cannot_ask_for_any_rate_or_size() {
     assert!(SoundData::new(vec![0.0; 4], audio::MAX_SAMPLE_RATE, 1).is_ok());
@@ -733,6 +736,7 @@ fn files_cannot_ask_for_any_rate_or_size() {
     assert!(audio::codec::flac::decode_flac_with_limit(&flac, 100_000).is_ok());
 }
 
+#[cfg(feature = "wav")]
 #[test]
 fn a_cut_wav_stream_knows_its_length() {
     let clip = SoundData::new(vec![0.1; 1000], 48_000, 1).unwrap();
@@ -742,12 +746,14 @@ fn a_cut_wav_stream_knows_its_length() {
     assert_eq!(stream.total_frames(), Some(600));
 }
 
-/// Counts what is read, and can put a wrong seek table into the file.
+/// Counts what is read.
+#[cfg(all(feature = "qoa", feature = "flac"))]
 struct Counting {
     inner: Cursor<Vec<u8>>,
     read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
+#[cfg(all(feature = "qoa", feature = "flac"))]
 impl Read for Counting {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
@@ -756,12 +762,14 @@ impl Read for Counting {
     }
 }
 
+#[cfg(all(feature = "qoa", feature = "flac"))]
 impl Seek for Counting {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
         self.inner.seek(pos)
     }
 }
 
+#[cfg(all(feature = "qoa", feature = "flac"))]
 #[test]
 fn streams_seek_without_decoding_what_was_before() {
     use std::sync::atomic::Ordering;
@@ -789,6 +797,7 @@ fn streams_seek_without_decoding_what_was_before() {
     }
 }
 
+#[cfg(feature = "flac")]
 #[test]
 fn a_wrong_seek_table_is_not_believed() {
     let clip = SoundData::new(sine(50_000, 48_000), 48_000, 1).unwrap();
