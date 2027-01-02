@@ -1,5 +1,5 @@
 //! Cross-platform, pure-Fero real-time audio playback, multi-bus mixing, spatial sound,
-//! procedural synthesis, and audio codecs (WAV, QOA, FLAC) for games and apps.
+//! procedural synthesis, and audio codecs (WAV, QOA, FLAC, MP3) for games and apps.
 //!
 //! # Quick Start
 //! ```fero,no_run
@@ -29,6 +29,7 @@
 //! - `wav` (default): RIFF/WAVE PCM (8/16/24/32-bit) and IEEE Float32 decoder & encoder.
 //! - `qoa` (default): Quite OK Audio (~5× compressed) decoder & encoder.
 //! - `flac` (default): Free Lossless Audio Codec (RFC 9639) decoder & encoder.
+//! - `mp3` (default): Pure-Fero MPEG-1/2/2.5 Layer III (MP3) decoder & streaming reader.
 //! - `synth` (default): Procedural waveform synthesizer and retro game SFX presets.
 //! - `playback` (default): Native real-time OS audio output (macOS AudioQueue, Windows `winmm`,
 //!   Linux PulseAudio/ALSA, Web Audio). Disable for pure offline mixing.
@@ -43,6 +44,7 @@ mod stream;
 mod sys;
 
 pub mod codec;
+pub mod dsp;
 
 #[cfg(feature = "synth")]
 pub mod synth;
@@ -51,13 +53,13 @@ pub use engine::{AudioBackend, AudioConfig, AudioEngine};
 pub use error::{AudioError, AudioResult};
 pub use mixer::{BusId, EmitterParams, Mixer, PlayOptions, PlaybackState, SoundId, SpatialParams};
 pub use sound::{ChannelLayout, MAX_SAMPLE_RATE, SoundData};
-pub use stream::SoundStream;
+pub use stream::{PcmStreamSender, SoundStream};
 
 /// Curated imports for game and application audio playback.
 pub mod prelude {
     pub use crate::{
         AudioBackend, AudioConfig, AudioEngine, AudioError, AudioResult, BusId, ChannelLayout,
-        EmitterParams, Mixer, PlayOptions, PlaybackState, SoundData, SoundId, SoundStream,
-        SpatialParams,
+        EmitterParams, Mixer, PcmStreamSender, PlayOptions, PlaybackState, SoundData, SoundId,
+        SoundStream, SpatialParams,
     };
 }

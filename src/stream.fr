@@ -1,10 +1,11 @@
-//! Streaming audio decoders that decompress WAV, QOA, and FLAC frame-by-frame
+//! Streaming audio decoders that decompress WAV, QOA, FLAC, and MP3 frame-by-frame
 //! on demand without expanding entire music tracks into memory.
 
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
+    sync::{Arc, Mutex},
 };
 
 use crate::{
@@ -921,6 +922,174 @@ impl FlacStreamInner {
 }
 
 // ---------------------------------------------------------------------------
+// MP3 Streaming Decoder (frame-by-frame Layer III with reservoir-aware seek)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "mp3")]
+struct Mp3FrameLoc {
+    offset: u64,
+    size: usize,
+    sample_start: u64,
+    sample_count: u64,
+}
+
+#[cfg(feature = "mp3")]
+struct Mp3StreamInner {
+    src: ByteSource,
+    decoder: crate::codec::mp3::Mp3Decoder,
+    channels: u16,
+    sample_rate: u32,
+    total_frames: u64,
+    frames: Vec<Mp3FrameLoc>,
+    frame_cursor: usize,
+    raw_frame: Vec<u8>,
+    pcm_buf: Vec<f32>,
+    pcm_pos: usize,
+}
+
+#[cfg(feature = "mp3")]
+impl Mp3StreamInner {
+    fn open(mut src: ByteSource) -> AudioResult<Mp3StreamInner> {
+        src.seek_to(0)?;
+        let mut all = Vec::new();
+        let mut tmp = [0u8; 8192];
+        loop {
+            let n = src.read_some(&mut tmp)?;
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&tmp[..n]);
+        }
+
+        let mut pos = crate::codec::mp3::skip_id3v2(&all);
+        let mut frames = Vec::new();
+        let mut sample_rate = 0u32;
+        let mut channels = 0u16;
+        let mut total_frames = 0u64;
+
+        while pos + 4 <= all.len() {
+            if let Some(hdr) = crate::codec::mp3::parse_mp3_header(&all[pos..]) {
+                if pos + hdr.frame_bytes <= all.len() {
+                    if sample_rate == 0 {
+                        sample_rate = hdr.sample_rate;
+                        channels = hdr.channels;
+                    }
+                    let sc = hdr.samples_per_channel as u64;
+                    frames.push(Mp3FrameLoc {
+                        offset: pos as u64,
+                        size: hdr.frame_bytes,
+                        sample_start: total_frames,
+                        sample_count: sc,
+                    });
+                    total_frames += sc;
+                    pos += hdr.frame_bytes;
+                    continue;
+                }
+            }
+            pos += 1;
+        }
+
+        if frames.is_empty() || sample_rate == 0 || channels == 0 {
+            return Err(AudioError::InvalidFormat(
+                "no valid MPEG Layer III frames found in MP3 stream".to_string(),
+            ));
+        }
+
+        Ok(Mp3StreamInner {
+            src,
+            decoder: crate::codec::mp3::Mp3Decoder::new(),
+            channels,
+            sample_rate,
+            total_frames,
+            frames,
+            frame_cursor: 0,
+            raw_frame: Vec::with_capacity(2048),
+            pcm_buf: Vec::new(),
+            pcm_pos: 0,
+        })
+    }
+
+    fn seek_frame(&mut self, target: u64) -> AudioResult<()> {
+        let goal = target.min(self.total_frames);
+        self.decoder.reset();
+        self.pcm_buf.clear();
+        self.pcm_pos = 0;
+
+        let idx = match self.frames.binary_search_by_key(&goal, |f| f.sample_start) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+
+        // Prime up to 2 frames ahead to warm up the MP3 bit reservoir and MDCT overlap
+        let prime_start = idx.saturating_sub(2);
+        self.frame_cursor = prime_start;
+        for _ in prime_start..idx {
+            let _ = self.refill_frame();
+            self.pcm_buf.clear();
+            self.pcm_pos = 0;
+        }
+        if self.refill_frame() {
+            let f_start = self.frames[idx].sample_start;
+            let skip = goal.saturating_sub(f_start) as usize;
+            let ch = self.channels as usize;
+            self.pcm_pos = (skip * ch).min(self.pcm_buf.len());
+        }
+        Ok(())
+    }
+
+    fn refill_frame(&mut self) -> bool {
+        while self.frame_cursor < self.frames.len() {
+            let loc = &self.frames[self.frame_cursor];
+            self.frame_cursor += 1;
+            if self.src.seek_to(loc.offset).is_err() {
+                return false;
+            }
+            self.raw_frame.resize(loc.size, 0);
+            let Ok(got) = self.src.read_exact_or_eof(&mut self.raw_frame) else {
+                return false;
+            };
+            if got < loc.size {
+                return false;
+            }
+            match self.decoder.decode_frame_bytes(&self.raw_frame) {
+                Ok(Some((_hdr, pcm))) => {
+                    self.pcm_buf = pcm;
+                    self.pcm_pos = 0;
+                    return !self.pcm_buf.is_empty();
+                }
+                Ok(None) => continue,
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    fn read_frames(&mut self, out: &mut [f32]) -> usize {
+        let ch = self.channels as usize;
+        let target_frames = out.len() / ch;
+        let mut written = 0usize;
+
+        while written < target_frames {
+            let avail_samples = self.pcm_buf.len().saturating_sub(self.pcm_pos);
+            if avail_samples < ch {
+                if !self.refill_frame() {
+                    break;
+                }
+                continue;
+            }
+            let avail_frames = avail_samples / ch;
+            let take = (target_frames - written).min(avail_frames);
+            let s_count = take * ch;
+            out[(written * ch)..((written + take) * ch)]
+                .copy_from_slice(&self.pcm_buf[self.pcm_pos..(self.pcm_pos + s_count)]);
+            self.pcm_pos += s_count;
+            written += take;
+        }
+        written
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Internal StreamDecoder trait (clean dynamic dispatch across enabled codecs)
 // ---------------------------------------------------------------------------
 
@@ -989,6 +1158,25 @@ impl StreamDecoder for FlacStreamInner {
     }
 }
 
+#[cfg(feature = "mp3")]
+impl StreamDecoder for Mp3StreamInner {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+    fn total_frames(&self) -> Option<u64> {
+        Some(self.total_frames)
+    }
+    fn seek_frame(&mut self, frame: u64) -> AudioResult<()> {
+        Mp3StreamInner::seek_frame(self, frame)
+    }
+    fn read_frames(&mut self, out: &mut [f32]) -> usize {
+        Mp3StreamInner::read_frames(self, out)
+    }
+}
+
 struct MemoryStreamInner {
     sound: SoundData,
     frame_pos: usize,
@@ -1025,10 +1213,198 @@ impl StreamDecoder for MemoryStreamInner {
 }
 
 // ---------------------------------------------------------------------------
+// Live Gapless PCM Ring-Buffer Stream (`SoundStream::pcm_channel`)
+// ---------------------------------------------------------------------------
+
+struct PcmRingState {
+    buf: Vec<f32>,
+    head: usize,
+    len: usize,
+    sample_rate: u32,
+    channels: u16,
+    closed: bool,
+    consumed_frames: u64,
+}
+
+impl PcmRingState {
+    fn capacity_samples(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn push_samples(&mut self, samples: &[f32]) -> usize {
+        let ch = self.channels as usize;
+        if ch == 0 || samples.is_empty() {
+            return 0;
+        }
+        let aligned = (samples.len() / ch) * ch;
+        let free = self.capacity_samples().saturating_sub(self.len);
+        let to_write = aligned.min((free / ch) * ch);
+        if to_write == 0 {
+            return 0;
+        }
+        let cap = self.capacity_samples();
+        let tail = (self.head + self.len) % cap;
+        let first = to_write.min(cap - tail);
+        self.buf[tail..(tail + first)].copy_from_slice(&samples[..first]);
+        if first < to_write {
+            let rem = to_write - first;
+            self.buf[..rem].copy_from_slice(&samples[first..to_write]);
+        }
+        self.len += to_write;
+        to_write
+    }
+
+    fn read_frames_into(&mut self, out: &mut [f32]) -> usize {
+        let ch = self.channels as usize;
+        let want_frames = out.len() / ch;
+        if want_frames == 0 {
+            return 0;
+        }
+        let avail_frames = self.len / ch;
+        if avail_frames == 0 {
+            if self.closed {
+                return 0;
+            }
+            // Output a tiny low-latency silence burst (<= 64 frames, ~1.3 ms @ 48 kHz) so the
+            // voice stays alive gaplessly without filling a huge silent lookahead buffer.
+            let silence_frames = want_frames.min(64);
+            out[..(silence_frames * ch)].fill(0.0);
+            return silence_frames;
+        }
+        let take_frames = want_frames.min(avail_frames);
+        let take_samples = take_frames * ch;
+        let cap = self.capacity_samples();
+        let first = take_samples.min(cap - self.head);
+        out[..first].copy_from_slice(&self.buf[self.head..(self.head + first)]);
+        if first < take_samples {
+            let rem = take_samples - first;
+            out[first..take_samples].copy_from_slice(&self.buf[..rem]);
+        }
+        self.head = (self.head + take_samples) % cap;
+        self.len -= take_samples;
+        self.consumed_frames += take_frames as u64;
+        take_frames
+    }
+}
+
+/// Thread-safe producer handle feeding interleaved `f32` PCM samples into a live gapless
+/// [`SoundStream`] created by [`SoundStream::pcm_channel`].
+///
+/// Ideal for video players, emulators, VoIP, and real-time audio decoders that push decoded PCM
+/// blocks continuously without stopping or restarting mixer voices.
+pub struct PcmStreamSender {
+    state: Arc<Mutex<PcmRingState>>,
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl PcmStreamSender {
+    /// Returns the stream sample rate in Hz.
+    #[inline]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Returns the interleaved channel count.
+    #[inline]
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    /// Pushes interleaved `f32` PCM samples into the ring buffer without blocking.
+    ///
+    /// Returns the number of samples written (always a multiple of `channels`).
+    pub fn push(&self, samples: &[f32]) -> usize {
+        self.state
+            .lock()
+            .map_or(0, |mut st| st.push_samples(samples))
+    }
+
+    /// Immediately discards all queued samples (for example, on timeline seek).
+    pub fn clear(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.head = 0;
+            st.len = 0;
+        }
+    }
+
+    /// Returns the number of multi-channel frames currently buffered and waiting to play.
+    pub fn queued_frames(&self) -> usize {
+        self.state
+            .lock()
+            .map_or(0, |st| st.len / (self.channels as usize))
+    }
+
+    /// Returns the buffered audio duration currently queued in seconds.
+    pub fn queued_secs(&self) -> f64 {
+        (self.queued_frames() as f64) / (self.sample_rate.max(1) as f64)
+    }
+
+    /// Returns the remaining free capacity in multi-channel frames.
+    pub fn free_frames(&self) -> usize {
+        self.state.lock().map_or(0, |st| {
+            st.capacity_samples().saturating_sub(st.len) / (self.channels as usize)
+        })
+    }
+
+    /// Returns the cumulative number of real audio frames consumed by the audio output thread.
+    pub fn consumed_frames(&self) -> u64 {
+        self.state.lock().map_or(0, |st| st.consumed_frames)
+    }
+
+    /// Signals end-of-stream so the paired [`SoundStream`] finishes cleanly once remaining
+    /// buffered samples drain.
+    pub fn close(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.closed = true;
+        }
+    }
+}
+
+impl Drop for PcmStreamSender {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+struct PcmRingStreamInner {
+    state: Arc<Mutex<PcmRingState>>,
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl StreamDecoder for PcmRingStreamInner {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    fn total_frames(&self) -> Option<u64> {
+        None
+    }
+
+    fn seek_frame(&mut self, _frame: u64) -> AudioResult<()> {
+        Err(AudioError::Unsupported(
+            "live PCM ring-buffer streams do not support seeking; call PcmStreamSender::clear()"
+                .to_string(),
+        ))
+    }
+
+    fn read_frames(&mut self, out: &mut [f32]) -> usize {
+        self.state
+            .lock()
+            .map_or(0, |mut st| st.read_frames_into(out))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Public SoundStream API
 // ---------------------------------------------------------------------------
 
-/// Incremental, low-memory audio stream decoded on demand (WAV, QOA, or FLAC).
+/// Incremental, low-memory audio stream decoded on demand (WAV, QOA, FLAC, or MP3).
 ///
 /// Unlike [`SoundData`], which decodes an entire audio file into RAM up front,
 /// `SoundStream` keeps only a small rolling frame buffer (a few kilobytes) in memory,
@@ -1228,6 +1604,46 @@ impl SoundStream {
         })
     }
 
+    /// Opens an MP3 file on disk for frame-by-frame streaming playback.
+    #[cfg(feature = "mp3")]
+    pub fn from_mp3_file<P: AsRef<Path>>(path: P) -> AudioResult<SoundStream> {
+        let src = ByteSource::from_path(path.as_ref())?;
+        Ok(SoundStream {
+            inner: Box::new(Mp3StreamInner::open(src)?),
+        })
+    }
+
+    /// Opens an MP3 byte range `[offset, offset + len)` within a container file on disk.
+    #[cfg(feature = "mp3")]
+    pub fn from_mp3_file_range<P: AsRef<Path>>(
+        path: P,
+        offset: u64,
+        len: u64,
+    ) -> AudioResult<SoundStream> {
+        let src = ByteSource::from_file_range(path.as_ref(), offset, len)?;
+        Ok(SoundStream {
+            inner: Box::new(Mp3StreamInner::open(src)?),
+        })
+    }
+
+    /// Creates a frame-by-frame MP3 stream from any seekable reader.
+    #[cfg(feature = "mp3")]
+    pub fn from_mp3_reader<R: Read + Seek + Send + 'static>(reader: R) -> AudioResult<SoundStream> {
+        let src = ByteSource::from_reader(reader);
+        Ok(SoundStream {
+            inner: Box::new(Mp3StreamInner::open(src)?),
+        })
+    }
+
+    /// Creates a frame-by-frame MP3 stream from owned MP3 bytes.
+    #[cfg(feature = "mp3")]
+    pub fn from_mp3_bytes(bytes: Vec<u8>) -> AudioResult<SoundStream> {
+        let src = ByteSource::from_bytes(bytes);
+        Ok(SoundStream {
+            inner: Box::new(Mp3StreamInner::open(src)?),
+        })
+    }
+
     /// Wraps an already-decoded [`SoundData`] clip as a [`SoundStream`].
     pub fn from_sound_data(sound: SoundData) -> SoundStream {
         SoundStream {
@@ -1236,6 +1652,52 @@ impl SoundStream {
                 frame_pos: 0,
             }),
         }
+    }
+
+    /// Creates a live, gapless ring-buffer `(PcmStreamSender, SoundStream)` channel.
+    ///
+    /// Play the returned [`SoundStream`] once on [`crate::AudioEngine`] or [`crate::Mixer`] (with
+    /// `looping = false`) and continuously push decoded `f32` PCM frames through the
+    /// [`PcmStreamSender`] from any thread with zero voice-restart gaps or clicks.
+    pub fn pcm_channel(
+        sample_rate: u32,
+        channels: u16,
+        capacity_frames: usize,
+    ) -> AudioResult<(PcmStreamSender, SoundStream)> {
+        if sample_rate == 0 {
+            return Err(AudioError::InvalidFormat(
+                "pcm_channel sample_rate must be non-zero".to_string(),
+            ));
+        }
+        if channels == 0 {
+            return Err(AudioError::InvalidFormat(
+                "pcm_channel channels must be non-zero".to_string(),
+            ));
+        }
+        let cap_frames = capacity_frames.max(256);
+        let cap_samples = cap_frames * (channels as usize);
+        let state = Arc::new(Mutex::new(PcmRingState {
+            buf: vec![0.0; cap_samples],
+            head: 0,
+            len: 0,
+            sample_rate,
+            channels,
+            closed: false,
+            consumed_frames: 0,
+        }));
+        let sender = PcmStreamSender {
+            state: state.clone(),
+            sample_rate,
+            channels,
+        };
+        let stream = SoundStream {
+            inner: Box::new(PcmRingStreamInner {
+                state,
+                sample_rate,
+                channels,
+            }),
+        };
+        Ok((sender, stream))
     }
 
     fn open_auto(src: &mut ByteSource) -> AudioResult<SoundStream> {
@@ -1253,8 +1715,11 @@ impl SoundStream {
         if got >= 4 && &magic[0..4] == b"fLaC" {
             return open_flac_stream(owned);
         }
+        if crate::codec::looks_like_mp3(&magic[..got]) {
+            return open_mp3_stream(owned);
+        }
         Err(AudioError::InvalidFormat(
-            "unrecognized audio stream header (expected WAV, QOA, or FLAC)".to_string(),
+            "unrecognized audio stream header (expected WAV, QOA, FLAC, or MP3)".to_string(),
         ))
     }
 
@@ -1344,5 +1809,19 @@ fn open_flac_stream(src: ByteSource) -> AudioResult<SoundStream> {
 fn open_flac_stream(_src: ByteSource) -> AudioResult<SoundStream> {
     Err(AudioError::Unsupported(
         "FLAC streaming requires the `flac` feature".to_string(),
+    ))
+}
+
+#[cfg(feature = "mp3")]
+fn open_mp3_stream(src: ByteSource) -> AudioResult<SoundStream> {
+    Ok(SoundStream {
+        inner: Box::new(Mp3StreamInner::open(src)?),
+    })
+}
+
+#[cfg(not(feature = "mp3"))]
+fn open_mp3_stream(_src: ByteSource) -> AudioResult<SoundStream> {
+    Err(AudioError::Unsupported(
+        "MP3 streaming requires the `mp3` feature".to_string(),
     ))
 }

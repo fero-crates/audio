@@ -1,4 +1,4 @@
-//! Pure-Fero audio container decoders and encoders (WAV, QOA, FLAC).
+//! Pure-Fero audio container decoders and encoders (WAV, QOA, FLAC, MP3).
 
 use crate::{
     error::{AudioError, AudioResult},
@@ -16,6 +16,10 @@ pub mod qoa;
 /// Free Lossless Audio Codec (FLAC) decoder and encoder.
 #[cfg(feature = "flac")]
 pub mod flac;
+
+/// MPEG-1/2/2.5 Layer III (MP3) pure-Fero audio decoder.
+#[cfg(feature = "mp3")]
+pub mod mp3;
 
 #[cfg(feature = "wav")]
 fn dispatch_wav(bytes: &[u8]) -> AudioResult<SoundData> {
@@ -53,7 +57,32 @@ fn dispatch_flac(_bytes: &[u8]) -> AudioResult<SoundData> {
     ))
 }
 
-/// Sniffs the container magic header and decodes WAV, QOA, or FLAC audio bytes.
+#[cfg(feature = "mp3")]
+fn dispatch_mp3(bytes: &[u8]) -> AudioResult<SoundData> {
+    mp3::decode_mp3(bytes)
+}
+
+#[cfg(not(feature = "mp3"))]
+fn dispatch_mp3(_bytes: &[u8]) -> AudioResult<SoundData> {
+    Err(AudioError::Unsupported(
+        "MP3 decoding requires the `mp3` feature".to_string(),
+    ))
+}
+
+pub(crate) fn looks_like_mp3(bytes: &[u8]) -> bool {
+    if bytes.len() >= 3 && &bytes[0..3] == b"ID3" {
+        return true;
+    }
+    bytes.len() >= 4
+        && bytes[0] == 0xFF
+        && (bytes[1] & 0xE0) == 0xE0
+        && (bytes[1] & 0x18) != 0x08
+        && (bytes[1] & 0x06) == 0x02
+        && (bytes[2] & 0xF0) != 0xF0
+        && (bytes[2] & 0x0C) != 0x0C
+}
+
+/// Sniffs the container magic header and decodes WAV, QOA, FLAC, or MP3 audio bytes.
 pub fn decode(bytes: &[u8]) -> AudioResult<SoundData> {
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
         return dispatch_wav(bytes);
@@ -64,7 +93,10 @@ pub fn decode(bytes: &[u8]) -> AudioResult<SoundData> {
     if bytes.len() >= 4 && &bytes[0..4] == b"fLaC" {
         return dispatch_flac(bytes);
     }
+    if looks_like_mp3(bytes) {
+        return dispatch_mp3(bytes);
+    }
     Err(AudioError::InvalidFormat(
-        "unrecognized audio container header (expected WAV, QOA, or FLAC)".to_string(),
+        "unrecognized audio container header (expected WAV, QOA, FLAC, or MP3)".to_string(),
     ))
 }
